@@ -6,6 +6,8 @@
 
 > 非官方插件，与 OpenAI 无关，账号风险自负。请求消耗你 ChatGPT 套餐里的 Codex 额度（与 Codex 共用 5 小时 / 7 天窗口）。
 
+<p align="center"><img src="docs/preview.png" width="520" alt="ChatGPT Dot 使用效果"></p>
+
 ## 安装与使用
 
 ```bash
