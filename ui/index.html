@@ -1180,6 +1180,31 @@
           </div>
         </div>
 
+        <div class="setting-row align-top">
+          <div class="setting-label">思考等级</div>
+          <div class="setting-control">
+            <div class="seg" id="effortSeg" role="group" aria-label="默认思考等级">
+              <button type="button" data-effort="low">Low</button>
+              <button type="button" data-effort="medium">Medium</button>
+              <button type="button" data-effort="high">High</button>
+              <button type="button" data-effort="xhigh">XHigh</button>
+              <button type="button" data-effort="max" class="active">Max</button>
+            </div>
+            <div id="effortHint" class="subtext">默认 Max（单回合最高推理深度）；请求体 reasoning.effort / reasoning_effort / output_config.effort 或请求头 X-Codex-Reasoning-Effort 可按次覆盖。</div>
+          </div>
+        </div>
+
+        <div class="setting-row align-top">
+          <div class="setting-label">上下文窗口</div>
+          <div class="setting-control">
+            <div class="seg" id="contextWindowSeg" role="group" aria-label="上下文窗口模式">
+              <button type="button" data-maxctx="1" class="active">最大 872K</button>
+              <button type="button" data-maxctx="0">官方默认</button>
+            </div>
+            <div id="contextWindowHint" class="subtext">已开启最大 872K（有效窗口 828.4K；请求头 X-Codex-Context-Window 可按次覆盖）。</div>
+          </div>
+        </div>
+
         <div class="setting-row">
           <label class="setting-label" for="baseUrlInput">Base URL</label>
           <div class="setting-control">
@@ -1373,7 +1398,9 @@
       name: $("nameInput").value.trim(),
       id: $("idInput").value.trim(),
       protocol: appState.protocol,
+      defaultEffort: appState.defaultEffort || "max",
       defaultServiceTier: appState.defaultServiceTier || "",
+      maxContextWindow: appState.maxContextWindow !== false,
       baseUrl: $("baseUrlInput").value.trim(),
       selected: (appState.models || []).filter((m) => m.selected).map((m) => m.id).sort(),
     })
@@ -1529,6 +1556,36 @@
     }
   }
 
+  function renderEffort() {
+    const eff = appState?.defaultEffort || "max"
+    for (const btn of $("effortSeg").querySelectorAll("button[data-effort]")) {
+      const on = btn.dataset.effort === eff
+      btn.classList.toggle("active", on)
+      btn.setAttribute("aria-pressed", String(on))
+    }
+    const hint = $("effortHint")
+    if (eff === "max") {
+      hint.textContent = "默认 Max（单回合最高推理深度，全系 8 个模型均支持）；请求体 reasoning.effort 或请求头 X-Codex-Reasoning-Effort 可按次覆盖。"
+    } else {
+      hint.textContent = `默认 ${eff} 思考等级；请求体 reasoning.effort / reasoning_effort / output_config.effort 或请求头 X-Codex-Reasoning-Effort 可按次覆盖。`
+    }
+  }
+
+  function renderContextWindow() {
+    const enabled = appState?.maxContextWindow !== false
+    for (const btn of $("contextWindowSeg").querySelectorAll("button[data-maxctx]")) {
+      const on = (btn.dataset.maxctx === "1") === enabled
+      btn.classList.toggle("active", on)
+      btn.setAttribute("aria-pressed", String(on))
+    }
+    const hint = $("contextWindowHint")
+    if (enabled) {
+      hint.textContent = "已开启最大 872K（Prewarm 传入 872000，95% 有效窗口 828.4K；请求头 X-Codex-Context-Window 可按次覆盖）。"
+    } else {
+      hint.textContent = "已切回官方默认窗口（gpt-6.2-astra 272K，gpt-6.2-sol·6.1-terra·6.1-sol 500K）。"
+    }
+  }
+
   function render() {
     if (!appState) return
     $("topTitle").textContent = appState.name || appState.id
@@ -1548,6 +1605,8 @@
     }
 
     renderServiceTier()
+    renderEffort()
+    renderContextWindow()
     renderAccounts()
     renderUpstream()
     renderModels()
@@ -1819,7 +1878,9 @@
       name: $("nameInput").value.trim(),
       id: $("idInput").value.trim(),
       protocol: appState.protocol,
+      defaultEffort: appState.defaultEffort || "max",
       defaultServiceTier: appState.defaultServiceTier || "",
+      maxContextWindow: appState.maxContextWindow !== false,
       baseUrl: $("baseUrlInput").value.trim(),
       selectedModelIds: (appState.models || []).filter((m) => m.selected).map((m) => m.id),
     }
@@ -1927,6 +1988,22 @@
     if (!btn || btn.disabled || !appState) return
     appState.defaultServiceTier = btn.dataset.tier || ""
     renderServiceTier()
+    updateDirtyState()
+  })
+
+  $("effortSeg").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-effort]")
+    if (!btn || btn.disabled || !appState) return
+    appState.defaultEffort = btn.dataset.effort || "max"
+    renderEffort()
+    updateDirtyState()
+  })
+
+  $("contextWindowSeg").addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-maxctx]")
+    if (!btn || btn.disabled || !appState) return
+    appState.maxContextWindow = btn.dataset.maxctx === "1"
+    renderContextWindow()
     updateDirtyState()
   })
 

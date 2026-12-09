@@ -7,6 +7,7 @@ import {
   DEFAULT_LOCAL_HOST,
   DEFAULT_LOCAL_PORT,
   DEFAULT_MODELS,
+  MAX_MODEL_CONTEXT_WINDOW,
   PROVIDER_ID,
   normalizeEffort,
   normalizeServiceTier,
@@ -27,6 +28,7 @@ import {
 } from "./lib/aeon-client.mjs"
 import {
   buildModelsListResponse,
+  classifyProtocolError,
   executeProtocolRequest,
   parseAnthropicRequest,
   parseChatRequest,
@@ -40,17 +42,27 @@ function readReqBody(req, maxBytes = 10 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = []
     let total = 0
+    let settled = false
+    const done = (fn, val) => {
+      if (settled) return
+      settled = true
+      fn(val)
+    }
     req.on("data", (chunk) => {
       total += chunk.length
       if (total > maxBytes) {
-        reject(new Error(`Request body exceeded ${maxBytes} bytes`))
+        done(reject, new Error(`Request body exceeded ${maxBytes} bytes`))
         req.destroy()
         return
       }
       chunks.push(chunk)
     })
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")))
-    req.on("error", reject)
+    req.on("end", () => done(resolve, Buffer.concat(chunks).toString("utf8")))
+    req.on("error", (err) => done(reject, err))
+    req.on("aborted", () => done(reject, new Error("Request aborted by client")))
+    req.on("close", () => {
+      if (!req.complete) done(reject, new Error("Request closed before body completed"))
+    })
   })
 }
 
@@ -90,19 +102,38 @@ function corsHeaders(req, extra = {}) {
   const headers = { Vary: "Origin", ...extra }
   if (allow) {
     headers["Access-Control-Allow-Origin"] = allow
-    headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, X-Api-Key, X-UI-Token, X-Codex-Service-Tier, Anthropic-Version"
+    headers["Access-Control-Allow-Headers"] =
+      "Authorization, Content-Type, X-Api-Key, X-UI-Token, X-Codex-Service-Tier, X-Codex-Context-Window, X-Codex-Reasoning-Effort, Anthropic-Version"
     headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
   }
   return headers
 }
 
-function sendJSON(res, status, data, req = res._dotReq) {
+function sendJSON(res, status, data, req = res._dotReq, extraHeaders = {}) {
   const body = JSON.stringify(data)
   res.writeHead(status, corsHeaders(req, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    ...extraHeaders,
   }))
   res.end(body)
+}
+
+function waitForDrainOrClose(nodeRes) {
+  return new Promise((resolve) => {
+    const cleanup = () => {
+      nodeRes.off("drain", onDone)
+      nodeRes.off("close", onDone)
+      nodeRes.off("error", onDone)
+    }
+    const onDone = () => {
+      cleanup()
+      resolve()
+    }
+    nodeRes.once("drain", onDone)
+    nodeRes.once("close", onDone)
+    nodeRes.once("error", onDone)
+  })
 }
 
 async function pipeWebResponse(webRes, nodeRes, req) {
@@ -118,22 +149,30 @@ async function pipeWebResponse(webRes, nodeRes, req) {
   }
 
   const reader = webRes.body.getReader()
+  let finished = false
   try {
     while (true) {
+      if (nodeRes.writableEnded || nodeRes.destroyed) break
       const { value, done } = await reader.read()
-      if (done) break
-      if (!nodeRes.writableEnded) {
+      if (done) {
+        finished = true
+        break
+      }
+      if (!nodeRes.writableEnded && !nodeRes.destroyed) {
         const ok = nodeRes.write(Buffer.from(value))
         if (!ok) {
-          await new Promise((r) => nodeRes.once("drain", r))
+          await waitForDrainOrClose(nodeRes)
         }
       }
     }
   } finally {
+    if (!finished) {
+      await reader.cancel().catch(() => {})
+    }
     try {
       reader.releaseLock()
     } catch {}
-    if (!nodeRes.writableEnded) nodeRes.end()
+    if (!nodeRes.writableEnded && !nodeRes.destroyed) nodeRes.end()
   }
 }
 
@@ -164,7 +203,7 @@ export function createDotGateway({
   async function getUpstreamCred(signal) {
     const manual = store.get().upstreamAuth
     if (manual && manual.accessToken) {
-      return resolveUpstreamCredential(
+      const resolved = await resolveUpstreamCredential(
         {
           type: manual.refreshToken ? "oauth" : "api",
           access: manual.accessToken,
@@ -178,11 +217,29 @@ export function createDotGateway({
             plan: manual.plan || "",
             userId: manual.userId || "",
             isFedramp: Boolean(manual.isFedramp),
+            idToken: manual.idToken || "",
             source: manual.source || "manual",
           },
         },
         { fetchImpl, signal },
       )
+      if (resolved?.refreshed) {
+        store.update({
+          upstreamAuth: {
+            ...manual,
+            accessToken: resolved.accessToken,
+            refreshToken: resolved.refreshToken || manual.refreshToken || "",
+            idToken: resolved.idToken || manual.idToken || "",
+            accountId: resolved.accountId || manual.accountId || "",
+            email: resolved.email || manual.email || "",
+            plan: resolved.plan || manual.plan || "",
+            userId: resolved.userId || manual.userId || "",
+            isFedramp: Boolean(resolved.isFedramp || manual.isFedramp),
+            expires: resolved.expires || manual.expires || 0,
+          },
+        })
+      }
+      return resolved
     }
     return null
   }
@@ -251,7 +308,9 @@ export function createDotGateway({
           ok: true,
           provider: PROVIDER_ID,
           enabled: store.get().enabled,
+          defaultEffort: normalizeEffort(store.get().defaultEffort, "max"),
           defaultServiceTier: store.get().defaultServiceTier || "default",
+          maxContextWindow: store.get().maxContextWindow !== false,
           port,
           upstream: { connected: up.connected, source: up.source },
         }, req)
@@ -302,7 +361,11 @@ export function createDotGateway({
         if (method === "POST" && pathname === "/api/ui/state") {
           const raw = await readReqBody(req)
           const patch = raw ? JSON.parse(raw) : {}
+          const prevMaxCtx = store.get().maxContextWindow !== false
           store.update(patch)
+          if ((store.get().maxContextWindow !== false) !== prevMaxCtx) {
+            sessionManager.standby = []
+          }
           return sendJSON(res, 200, { ok: true, state: store.publicView() })
         }
 
@@ -435,6 +498,7 @@ export function createDotGateway({
               model,
               effort,
               serviceTier: requestedServiceTier,
+              modelContextWindow: s.maxContextWindow !== false ? MAX_MODEL_CONTEXT_WINDOW : null,
               inputItems: [{ text: { text: "Write a concise 40-word technical explanation of TCP three-way handshake." } }],
               reasoningSummary: false,
               warmPool: s.warmThreadPool,
@@ -517,7 +581,7 @@ export function createDotGateway({
 
           const s = store.get()
           const model = stripProviderPrefix(body.model || "gpt-6.2-astra")
-          const effort = normalizeEffort(body.effort, s.defaultEffort || "ultra")
+          const effort = normalizeEffort(body.effort, s.defaultEffort || "max")
           const defaultTier = normalizeServiceTier(s.defaultServiceTier, null)
           const rawTier = body.serviceTier !== undefined ? body.serviceTier : body.service_tier
           const requestedServiceTier = normalizeServiceTier(rawTier, defaultTier)
@@ -548,6 +612,7 @@ export function createDotGateway({
               model,
               effort,
               serviceTier: requestedServiceTier,
+              modelContextWindow: s.maxContextWindow !== false ? MAX_MODEL_CONTEXT_WINDOW : null,
               inputItems: [{ text: { text: prompt } }],
               developerInstructions: body.systemPrompt ? String(body.systemPrompt) : undefined,
               reasoningSummary,
@@ -653,7 +718,7 @@ export function createDotGateway({
         const s = store.get()
         const selected = s.models.filter((m) => m.selected)
         const list = selected.length ? selected : s.models.length ? s.models : DEFAULT_MODELS
-        return sendJSON(res, 200, buildModelsListResponse(list))
+        return sendJSON(res, 200, buildModelsListResponse(list, { maxContextWindow: s.maxContextWindow !== false }))
       }
 
       if (method === "POST" && (pathname === "/v1/responses/compact" || pathname === "/responses/compact")) {
@@ -675,7 +740,7 @@ export function createDotGateway({
           pathname === "/v1/messages" ||
           pathname === "/messages")
       ) {
-        const raw = await readReqBody(req)
+        const raw = await readReqBody(req, 32 * 1024 * 1024)
         let body
         try {
           body = raw ? JSON.parse(raw) : {}
@@ -685,9 +750,12 @@ export function createDotGateway({
 
         const s = store.get()
         const defaults = {
-          defaultEffort: s.defaultEffort || "medium",
+          defaultEffort: normalizeEffort(s.defaultEffort, "max"),
+          headerEffort: req.headers["x-codex-reasoning-effort"],
           defaultServiceTier: normalizeServiceTier(s.defaultServiceTier, null),
           headerServiceTier: req.headers["x-codex-service-tier"],
+          modelContextWindow: s.maxContextWindow !== false ? MAX_MODEL_CONTEXT_WINDOW : null,
+          headerContextWindow: req.headers["x-codex-context-window"],
           reasoningSummary: s.reasoningSummary !== false,
         }
 
@@ -712,8 +780,32 @@ export function createDotGateway({
       return sendJSON(res, 404, { error: { message: `Not found: ${method} ${pathname}`, type: "not_found" } })
     } catch (err) {
       if (!res.headersSent) {
-        const status = err?.httpStatus && err.httpStatus >= 400 && err.httpStatus < 600 ? err.httpStatus : 500
-        sendJSON(res, status, { error: { message: err?.message || String(err), type: "server_error" } })
+        if (pathname.startsWith("/api/ui/")) {
+          const status = err?.httpStatus && err.httpStatus >= 400 && err.httpStatus < 600 ? err.httpStatus : 500
+          sendJSON(res, status, { error: err?.message || String(err) }, req)
+          return
+        }
+        const proto = pathname.endsWith("/messages") ? "anthropic" : pathname.endsWith("/responses") ? "responses" : "chat"
+        const info = classifyProtocolError(proto, err)
+        const extraHeaders = info.retryAfter ? { "Retry-After": info.retryAfter } : {}
+        if (proto === "anthropic") {
+          sendJSON(res, info.httpStatus, { type: "error", error: { type: info.type, message: info.message } }, req, extraHeaders)
+        } else {
+          sendJSON(
+            res,
+            info.httpStatus,
+            {
+              error: {
+                message: info.message,
+                type: info.type,
+                code: info.code,
+                ...(info.param ? { param: info.param } : {}),
+              },
+            },
+            req,
+            extraHeaders,
+          )
+        }
       } else if (!res.writableEnded) {
         res.end()
       }

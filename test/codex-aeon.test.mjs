@@ -4,10 +4,10 @@ import os from "node:os"
 import path from "node:path"
 import fs from "node:fs"
 import http from "node:http"
-import { normalizeEffort, normalizeServiceTier, stripProviderPrefix, RPC_METHODS } from "../lib/constants.mjs"
+import { DEFAULT_MODELS, MAX_MODEL_CONTEXT_WINDOW, normalizeEffort, clampEffortForModel, mapThinkingBudgetToEffort, normalizeModelContextWindow, normalizeServiceTier, stripProviderPrefix, RPC_METHODS } from "../lib/constants.mjs"
 import { decodeJwtPayload, extractTokenMeta, parseCodexAuthText, readLocalCodexAuth, resolveUpstreamCredential, sanitizeUpstreamAccountId } from "../lib/auth.mjs"
 import { AeonChildSessionManager, buildAsbHeaders, credPrincipalKey, isContextWindowExceededError } from "../lib/aeon-client.mjs"
-import { parseResponsesRequest, parseChatRequest, parseAnthropicRequest, executeProtocolRequest, classifyProtocolError } from "../lib/translator.mjs"
+import { buildModelsListResponse, parseResponsesRequest, parseChatRequest, parseAnthropicRequest, executeProtocolRequest, classifyProtocolError } from "../lib/translator.mjs"
 import { createDotGateway, startServer } from "../server.mjs"
 import { CodexAeonPlugin } from "../index.mjs"
 
@@ -123,7 +123,7 @@ function makeMockAsbFetch({ replyChunks = ["PO", "NG"], reasoningChunks = ["thin
 }
 
 test("normalizeEffort, normalizeServiceTier, and stripProviderPrefix handle ultra, fast, priority, and prefixes", () => {
-  assert.equal(normalizeEffort("ultra"), "ultra")
+  assert.equal(normalizeEffort("ultra"), "max")
   assert.equal(normalizeEffort("EXTRA_HIGH"), "xhigh")
   assert.equal(normalizeEffort("unknown", "high"), "high")
   assert.equal(normalizeServiceTier("fast"), "fast")
@@ -174,7 +174,7 @@ test("Responses, Chat, and Anthropic parsers map model, effort, service_tier, in
     { defaultServiceTier: null },
   )
   assert.equal(r.model, "gpt-6.2-astra")
-  assert.equal(r.effort, "ultra")
+  assert.equal(r.effort, "max")
   assert.equal(r.serviceTier, "fast")
   assert.equal(r.baseInstructions, "Be brief")
   assert.equal(r.stream, true)
@@ -212,7 +212,7 @@ test("Responses, Chat, and Anthropic parsers map model, effort, service_tier, in
     },
     { headerServiceTier: "fast" },
   )
-  assert.equal(a.effort, "ultra")
+  assert.equal(a.effort, "max")
   assert.equal(a.serviceTier, "fast")
   assert.equal(a.baseInstructions, "anthro sys")
 })
@@ -253,7 +253,7 @@ test("executeProtocolRequest streams OpenAI Responses SSE from aeon_child Attach
   assert.equal(calls[1].accept, "application/x-ndjson")
   assert.equal(calls[2].method, RPC_METHODS.ADD_USER_MESSAGE)
   assert.equal(calls[2].request.model, "gpt-6.2-astra")
-  assert.equal(calls[2].request.effort, "ultra")
+  assert.equal(calls[2].request.effort, "max")
   assert.deepEqual(calls[2].request.serviceTier, { string: "fast" })
 })
 
@@ -977,7 +977,7 @@ test("CodexAeonPlugin exposes valid Magpie/OpenCode provider hooks", async () =>
   assert.equal(hooks.auth.provider, "codex-aeon")
   assert.equal(hooks.auth.rotating, true)
   assert.ok(Array.isArray(hooks.auth.methods) && hooks.auth.methods.length === 2)
-  assert.ok(Array.isArray(hooks.auth.options) && hooks.auth.options.length === 6)
+  assert.ok(Array.isArray(hooks.auth.options) && hooks.auth.options.length === 7)
   assert.ok(hooks.auth.options.some((o) => o.key === "ultrafast_mode"))
   assert.ok(hooks.auth.options.some((o) => o.key === "fast_mode"))
 
@@ -1556,4 +1556,80 @@ test("Concurrent OAuth refresh shares a single in-flight request (no double-spen
   assert.equal(b.accessToken, freshJwt)
   assert.equal(c.accessToken, freshJwt)
   assert.equal(a.refreshToken, "rt-next-sf")
+})
+
+test("872K max context window: normalizeModelContextWindow, buildModelsListResponse, and Prewarm config override", async () => {
+  assert.equal(normalizeModelContextWindow(true), MAX_MODEL_CONTEXT_WINDOW)
+  assert.equal(normalizeModelContextWindow("872k"), 872000)
+  assert.equal(normalizeModelContextWindow("default"), null)
+  assert.equal(normalizeModelContextWindow(999999), 872000)
+
+  const listMax = buildModelsListResponse(DEFAULT_MODELS, { maxContextWindow: true })
+  const astraMax = listMax.data.find((m) => m.id === "gpt-6.2-astra")
+  assert.equal(astraMax.context_length, 872000)
+
+  const listDef = buildModelsListResponse(DEFAULT_MODELS, { maxContextWindow: false })
+  const astraDef = listDef.data.find((m) => m.id === "gpt-6.2-astra")
+  assert.equal(astraDef.context_length, 272000)
+
+  const parsed = parseResponsesRequest(
+    { model: "gpt-6.2-astra", input: "hi" },
+    { modelContextWindow: MAX_MODEL_CONTEXT_WINDOW },
+  )
+  assert.equal(parsed.modelContextWindow, 872000)
+  const parsedHdr = parseResponsesRequest(
+    { model: "gpt-6.2-astra", input: "hi" },
+    { modelContextWindow: MAX_MODEL_CONTEXT_WINDOW, headerContextWindow: "default" },
+  )
+  assert.equal(parsedHdr.modelContextWindow, null)
+})
+
+test("reasoning.effort aliases, persistent->max safety, Anthropic thinking budget mapping, and Luna clamp", () => {
+  assert.equal(normalizeEffort("persistent"), "max")
+  assert.equal(normalizeEffort("ultra"), "max")
+  assert.equal(normalizeEffort("standard"), "medium")
+  assert.equal(normalizeEffort("extended"), "high")
+  assert.equal(normalizeEffort("extra_high"), "xhigh")
+  assert.equal(mapThinkingBudgetToEffort(2048), "low")
+  assert.equal(mapThinkingBudgetToEffort(10000), "medium")
+  assert.equal(mapThinkingBudgetToEffort(20000), "high")
+  assert.equal(mapThinkingBudgetToEffort(36000), "xhigh")
+  assert.equal(mapThinkingBudgetToEffort(64000), "max")
+  assert.equal(clampEffortForModel("gpt-6-luna", "max"), "max")
+
+  const anth = parseAnthropicRequest({
+    model: "gpt-6.2-astra",
+    thinking: { type: "enabled", budget_tokens: 32000 },
+    messages: [{ role: "user", content: "think hard" }],
+  })
+  assert.equal(anth.effort, "xhigh")
+})
+
+test("Structured output invalid JSON schema returns HTTP 400 invalid_json_schema", async () => {
+  const parsed = parseResponsesRequest({
+    model: "gpt-6.2-astra",
+    input: "Return JSON",
+    text: {
+      format: {
+        type: "json_schema",
+        name: "bad_schema",
+        strict: true,
+        schema: {
+          type: "object",
+          properties: { a: { type: "string" } },
+          required: ["a"],
+          additionalProperties: true,
+        },
+      },
+    },
+  })
+  const cred = { accessToken: makeFakeJwt({ exp: Math.floor(Date.now() / 1000) + 3600 }), accountId: "acct-schema", userId: "u-schema" }
+  const res = await executeProtocolRequest(parsed, cred, {
+    fetchImpl: async () => {
+      throw new Error("should not call upstream on invalid_json_schema")
+    },
+  })
+  assert.equal(res.status, 400)
+  const body = await res.json()
+  assert.equal(body.error.code, "invalid_json_schema")
 })

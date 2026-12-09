@@ -4,11 +4,13 @@ import {
   DEFAULT_LOCAL_PORT,
   DEFAULT_MODELS,
   ICON_DATA_URI,
+  MAX_MODEL_CONTEXT_WINDOW,
   NPM_ANTHROPIC,
   NPM_CHAT,
   NPM_RESPONSES,
   PROVIDER_ID,
   PROVIDER_NAME,
+  normalizeEffort,
   normalizeServiceTier,
 } from "./lib/constants.mjs"
 import {
@@ -25,6 +27,7 @@ import {
 } from "./lib/aeon-client.mjs"
 import {
   buildModelsListResponse,
+  buildProtocolErrorResponse,
   executeProtocolRequest,
   parseAnthropicRequest,
   parseChatRequest,
@@ -119,7 +122,7 @@ function readHeaderValue(init, input, name) {
   return undefined
 }
 
-function toConfigModel(m) {
+function toConfigModel(m, { maxContextWindow = true } = {}) {
   const variants = Object.fromEntries((m.efforts || ["low", "medium", "high", "xhigh", "max"]).map((e) => [e, {}]))
   return {
     id: m.id,
@@ -129,7 +132,7 @@ function toConfigModel(m) {
     tool_call: true,
     temperature: false,
     limit: {
-      context: m.context || 272000,
+      context: maxContextWindow ? (m.maxContext || MAX_MODEL_CONTEXT_WINDOW) : (m.context || 272000),
       output: m.output || 128000,
     },
     modalities: {
@@ -145,7 +148,7 @@ function toConfigModel(m) {
   }
 }
 
-function toRuntimeModel(m) {
+function toRuntimeModel(m, { maxContextWindow = true } = {}) {
   const variants = Object.fromEntries((m.efforts || ["low", "medium", "high", "xhigh", "max"]).map((e) => [e, {}]))
   return {
     id: m.id,
@@ -161,7 +164,7 @@ function toRuntimeModel(m) {
     options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
     limit: {
-      context: m.context || 272000,
+      context: maxContextWindow ? (m.maxContext || MAX_MODEL_CONTEXT_WINDOW) : (m.context || 272000),
       output: m.output || 128000,
     },
     capabilities: {
@@ -324,16 +327,31 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
           },
         },
         {
-          key: "ultra_effort",
-          default: false,
-          label: "Default Ultra reasoning effort",
+          key: "max_context_window",
+          placement: "top",
+          default: true,
+          label: "Max context window (872K / 828K effective)",
           labels: {
-            zh: "默认使用 Ultra 思考等级",
-            en: "Default Ultra reasoning effort",
+            zh: "开启最大上下文窗口 (872K / 有效 828K)",
+            en: "Max context window (872K / 828K effective)",
           },
-          description: "Uses effort='ultra' when the caller does not specify reasoning effort.",
+          description: "Sends config.model_context_window=872000 on aeon_child Prewarm to unlock Codex Cloud's 872K (828.4K effective) maximum context window.",
           descriptions: {
-            zh: "调用方未显式传入思考等级时，默认按 effort='ultra' 发起 AddUserMessage。",
+            zh: "在 aeon_child Prewarm 中传入 config.model_context_window=872000，解锁 Codex Cloud 服务端最大 872K（95% 有效 828.4K）上下文窗口。",
+          },
+        },
+        {
+          key: "max_effort",
+          placement: "top",
+          default: false,
+          label: "Default Max reasoning effort (reasoning.effort='max')",
+          labels: {
+            zh: "默认使用 Max 最高深度思考 (reasoning.effort='max')",
+            en: "Default Max reasoning effort (reasoning.effort='max')",
+          },
+          description: "Uses effort='max' (verified deepest single-turn reasoning on Codex Cloud) when the caller does not specify reasoning.effort.",
+          descriptions: {
+            zh: "调用方未显式传入思考等级时，默认按 effort='max'（DotCloud 实测单回合最高思考深度）发起请求。",
           },
         },
         {
@@ -487,15 +505,11 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             const pathname = new URL(rawUrl, VIRTUAL_BASE_URL).pathname
             const method = (init.method || (input instanceof Request ? input.method : "POST")).toUpperCase()
             const signal = init.signal || (input instanceof Request ? input.signal : undefined)
-
-            const freshStored = await getAuth().catch(() => stored)
-            const liveCred = (await resolveUpstreamCredential(freshStored, { signal })) || cred
-            await persistRefreshedAuth(freshStored, liveCred)
-
-            if (method === "GET" && /\/models\/?$/i.test(pathname)) {
-              const live = await listLiveModels(liveCred, { signal }).catch(() => [])
-              return Response.json(buildModelsListResponse(live.length ? live : DEFAULT_MODELS))
-            }
+            const inferredProto = /\/messages\/?$/i.test(pathname)
+              ? "anthropic"
+              : /\/responses\/?$/i.test(pathname)
+                ? "responses"
+                : "chat"
 
             if (/\/responses\/compact\/?$/i.test(pathname)) {
               return Response.json(
@@ -508,6 +522,42 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
                 },
                 { status: 404 },
               )
+            }
+
+            const isModels = method === "GET" && /\/models\/?$/i.test(pathname)
+            const isResponses = method === "POST" && /\/responses\/?$/i.test(pathname)
+            const isMessages = method === "POST" && /\/messages\/?$/i.test(pathname)
+            const isChat = method === "POST" && /\/chat\/completions\/?$/i.test(pathname)
+            if (!isModels && !isResponses && !isMessages && !isChat) {
+              return Response.json(
+                {
+                  error: {
+                    message: `Unsupported ChatGPT Dot endpoint: ${method} ${pathname}`,
+                    type: "invalid_request_error",
+                    code: "unsupported_endpoint",
+                  },
+                },
+                { status: 404 },
+              )
+            }
+
+            let freshStored = stored
+            let liveCred
+            try {
+              freshStored = await getAuth().catch(() => stored)
+              liveCred = (await resolveUpstreamCredential(freshStored, { signal })) || cred
+              await persistRefreshedAuth(freshStored, liveCred)
+            } catch (err) {
+              if (signal?.aborted) throw err
+              return buildProtocolErrorResponse(inferredProto, err)
+            }
+
+            const storeMaxCtx = localServiceRef?.store?.get?.()?.maxContextWindow
+            const maxCtxEnabled = storeMaxCtx === false ? false : getBoolOption(magpie, "max_context_window", true)
+
+            if (isModels) {
+              const live = await listLiveModels(liveCred, { signal }).catch(() => [])
+              return Response.json(buildModelsListResponse(live.length ? live : DEFAULT_MODELS, { maxContextWindow: maxCtxEnabled }))
             }
 
             let bodyText = ""
@@ -528,18 +578,25 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
               : getBoolOption(magpie, "fast_mode", false)
                 ? "fast"
                 : null
+            const storeDefaultEffort = localServiceRef?.store?.get?.()?.defaultEffort
+              ? normalizeEffort(localServiceRef.store.get().defaultEffort, "medium")
+              : "medium"
+            const defaultEffort = getBoolOption(magpie, "max_effort", false) ? "max" : storeDefaultEffort
             const defaults = {
-              defaultEffort: getBoolOption(magpie, "ultra_effort", false) ? "ultra" : "medium",
+              defaultEffort,
+              headerEffort: readHeaderValue(init, input, "x-codex-reasoning-effort"),
               defaultServiceTier: storeDefaultTier || optionDefaultTier,
               headerServiceTier: readHeaderValue(init, input, "x-codex-service-tier"),
+              modelContextWindow: maxCtxEnabled ? MAX_MODEL_CONTEXT_WINDOW : null,
+              headerContextWindow: readHeaderValue(init, input, "x-codex-context-window"),
               reasoningSummary: getBoolOption(magpie, "reasoning_summary", true),
             }
             const warmPool = getBoolOption(magpie, "warm_thread_pool", true)
 
             let parsed
-            if (/\/responses\/?$/i.test(pathname)) {
+            if (isResponses) {
               parsed = parseResponsesRequest(body, defaults)
-            } else if (/\/messages\/?$/i.test(pathname)) {
+            } else if (isMessages) {
               parsed = parseAnthropicRequest(body, defaults)
             } else {
               parsed = parseChatRequest(body, defaults)
@@ -566,18 +623,24 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             try {
               return await runWithCred(liveCred)
             } catch (err) {
+              if (signal?.aborted) throw err
               const isAuthErr = err?.httpStatus === 401 || err?.signIn === "expired"
-              if (isAuthErr && liveCred.refreshToken && !signal?.aborted) {
+              if (isAuthErr && liveCred.refreshToken) {
                 const renewed = await resolveUpstreamCredential(freshStored || stored, {
                   forceRefresh: true,
                   signal,
                 }).catch(() => null)
                 if (renewed?.accessToken && renewed.accessToken !== liveCred.accessToken) {
                   await persistRefreshedAuth(freshStored || stored, renewed)
-                  return await runWithCred(renewed)
+                  try {
+                    return await runWithCred(renewed)
+                  } catch (retryErr) {
+                    if (signal?.aborted) throw retryErr
+                    return buildProtocolErrorResponse(parsed.protocol, retryErr)
+                  }
                 }
               }
-              throw err
+              return buildProtocolErrorResponse(parsed.protocol, err)
             }
           },
         }
@@ -587,7 +650,9 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
     async config(config) {
       config.provider ??= {}
       const was = config.provider[PROVIDER_ID] ?? {}
-      const defaultMap = Object.fromEntries(DEFAULT_MODELS.map((m) => [m.id, toConfigModel(m)]))
+      const storeMaxCtx = localServiceRef?.store?.get?.()?.maxContextWindow
+      const maxCtxEnabled = storeMaxCtx !== false
+      const defaultMap = Object.fromEntries(DEFAULT_MODELS.map((m) => [m.id, toConfigModel(m, { maxContextWindow: maxCtxEnabled })]))
       config.provider[PROVIDER_ID] = {
         name: PROVIDER_NAME,
         npm: NPM_RESPONSES,
@@ -602,19 +667,22 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
       async models(provider, { auth, signal } = {}) {
         const cred = await resolveUpstreamCredential(auth, { signal }).catch(() => null)
         if (!cred) return provider.models
+        await persistRefreshedAuth(auth, cred)
+        const storeMaxCtx = localServiceRef?.store?.get?.()?.maxContextWindow
+        const maxCtxEnabled = storeMaxCtx === false ? false : getBoolOption(magpie, "max_context_window", true)
         try {
           const live = await listLiveModels(cred, { signal })
           if (live.length > 0) {
-            return Object.fromEntries(live.map((m) => [m.id, toRuntimeModel(m)]))
+            return Object.fromEntries(live.map((m) => [m.id, toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })]))
           }
         } catch (err) {
-          const fallback = Object.fromEntries(DEFAULT_MODELS.map((m) => [m.id, toRuntimeModel(m)]))
+          const fallback = Object.fromEntries(DEFAULT_MODELS.map((m) => [m.id, toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })]))
           fallback[FELL_BACK] = true
           fallback[FELL_BACK_WHY] = err?.message || String(err)
           if (err?.signIn === "expired") throw err
           return fallback
         }
-        const fallback = Object.fromEntries(DEFAULT_MODELS.map((m) => [m.id, toRuntimeModel(m)]))
+        const fallback = Object.fromEntries(DEFAULT_MODELS.map((m) => [m.id, toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })]))
         fallback[FELL_BACK] = true
         return fallback
       },
