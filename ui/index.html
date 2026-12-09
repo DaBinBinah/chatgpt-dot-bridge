@@ -1105,7 +1105,7 @@
             <span id="upDot" class="dot"></span>
             <div class="upstream-text">
               <div class="upstream-primary">
-                <span id="upStatusText" class="upstream-who">正在检测本机 Codex 登录…</span>
+                <span id="upStatusText" class="upstream-who">正在读取上游凭据…</span>
                 <span id="upPlanTag" class="plan-tag" hidden></span>
               </div>
               <div id="upSubText" class="upstream-sub" hidden></div>
@@ -1260,6 +1260,7 @@
       <div class="section-head">
         <span class="section-title">访问密钥</span>
       </div>
+      <div class="subtext" style="margin:0 4px 8px">调用 /v1 接口时用 Authorization: Bearer 或 x-api-key 携带下面任一密钥。</div>
       <div class="card">
         <div id="accountsList"></div>
         <button type="button" class="acct-add" id="addKeyBtn">
@@ -1581,7 +1582,7 @@
     if (!upstreamInfo || !upstreamInfo.connected) {
       dot.className = "dot err"
       txt.textContent = "未连接上游 Codex 凭据"
-      sub.textContent = upstreamInfo?.codexAuthPath || "~/.codex/auth.json"
+      sub.textContent = "点「同步本机登录」导入 ~/.codex/auth.json，或填写 Token"
       sub.hidden = false
       return
     }
@@ -1600,7 +1601,7 @@
       planTag.textContent = String(upstreamInfo.plan).replace(/^PLAN_TYPE_/i, "").toUpperCase()
       planTag.hidden = false
     }
-    const srcLabel = upstreamInfo.source === "manual" ? "手动 Token" : "本机 Codex 登录"
+    const srcLabel = upstreamInfo.source === "codex-cli" ? "导入的本机 Codex 登录" : "手动 Token"
     sub.textContent = `已通过${srcLabel}连接`
     sub.hidden = false
 
@@ -2052,7 +2053,7 @@
   $("manualTokenBtn").addEventListener("click", async () => {
     const tok = await openInputModal({
       title: "手动填写 Access Token",
-      desc: "留空确定将恢复自动读取本机 ~/.codex/auth.json",
+      desc: "留空确定将清除已保存的上游凭据",
       placeholder: "eyJhbGciOiJSUzI1NiIs...",
       secret: true,
     })
@@ -2064,7 +2065,7 @@
       })
       upstreamInfo = r.upstream
       renderUpstream()
-      toast(tok.trim() ? "Token 验证通过" : "已恢复自动读取本机登录")
+      toast(tok.trim() ? "Token 验证通过" : "已清除上游凭据")
     } catch (err) {
       toast(`验证失败：${err.message}`)
     }

@@ -1,6 +1,6 @@
 {
   "name": "chatgpt-dot-bridge",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Unofficial Magpie provider plugin for ChatGPT dot / Codex Cloud (aeon_child threads): OpenAI Responses, Chat Completions and Anthropic Messages, with a local gateway and live test console.",
   "type": "module",
   "main": "./opencode.mjs",

@@ -56,6 +56,46 @@ function ensureLocalService(port) {
   return localServerPromise
 }
 
+async function stopLocalService() {
+  const pending = localServerPromise
+  localServerPromise = null
+  localServiceRef = null
+  const svc = await pending?.catch(() => null)
+  try {
+    svc?.stop?.()
+  } catch {}
+}
+
+let gatewayWatch = null
+
+function gatewayWanted(magpie, pluginOptions) {
+  if (pluginOptions?.localProxy === true || pluginOptions?.local_proxy === true) return true
+  try {
+    return magpie?.option?.(PROVIDER_ID, "local_proxy") === true
+  } catch {
+    return false
+  }
+}
+
+// The local_proxy switch is read live: magpie never re-runs the plugin factory on a toggle, and
+// reports every option as false until the plugin's hooks are registered, so the gateway starts
+// once the switch reads true and stops only after it was seen on and then turned off.
+function watchLocalService(magpie, port, pluginOptions) {
+  let seenOn = false
+  const tick = async () => {
+    if (gatewayWanted(magpie, pluginOptions)) {
+      seenOn = true
+      await ensureLocalService(port)
+    } else if (seenOn && localServerPromise) {
+      await stopLocalService()
+    }
+  }
+  if (gatewayWatch) clearInterval(gatewayWatch)
+  gatewayWatch = setInterval(() => tick().catch(() => {}), 2000)
+  gatewayWatch.unref?.()
+  return tick().catch(() => {})
+}
+
 function readHeaderValue(init, input, name) {
   const lower = name.toLowerCase()
   const hdrs = init?.headers
@@ -182,7 +222,7 @@ async function importLocalCodexSignIn({ signal } = {}) {
           email: local.email,
           plan: local.plan,
           idToken: local.idToken,
-          source: local.source === "magpie-codex" ? "magpie-codex" : "codex-cli",
+          source: "codex-cli",
           authPath,
         },
       }
@@ -191,14 +231,14 @@ async function importLocalCodexSignIn({ signal } = {}) {
 }
 
 export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {}) {
-  // Start local HTTP gateway + interactive test UI only when the plugin is invoked by Magpie
-  // (never on static import). Do NOT gate on magpie.option() here because optionValues() returns
-  // false before loadPlugins() registers this plugin's hooks.
+  // Start the local gateway only when invoked by Magpie (never on static import); see watchLocalService.
   const rawPort = Number(pluginOptions?.port)
   const port = Number.isInteger(rawPort) && rawPort > 0 && rawPort < 65536 ? rawPort : DEFAULT_LOCAL_PORT
-  if (pluginOptions?.localProxy !== false && process.env.CODEX_AEON_DISABLE_LOCAL_SERVER !== "1") {
-    await ensureLocalService(port)
-  }
+  const gatewayOff =
+    pluginOptions?.localProxy === false ||
+    pluginOptions?.local_proxy === false ||
+    process.env.CODEX_AEON_DISABLE_LOCAL_SERVER === "1"
+  if (!gatewayOff) await watchLocalService(magpie, port, pluginOptions)
 
   async function persistRefreshedAuth(oldAuth, cred) {
     if (!cred?.refreshed || !client?.auth?.set) return
@@ -246,9 +286,9 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             zh: "开启本地网关与测试台 (127.0.0.1:14326)",
             en: "Local gateway & test console (127.0.0.1:14326)",
           },
-          description: "Runs the local OpenAI Responses / Chat / Anthropic HTTP proxy and visual test console.",
+          description: "Runs the local OpenAI Responses / Chat / Anthropic HTTP proxy and visual test console. /v1 calls need a cae_ key from the console.",
           descriptions: {
-            zh: "在 127.0.0.1:14326 运行本地 OpenAI Responses / Chat / Anthropic 代理及可视化测试控制台。",
+            zh: "在 127.0.0.1:14326 运行本地 OpenAI Responses / Chat / Anthropic 代理及可视化测试控制台。调用 /v1 需携带控制台里的 cae_ 访问密钥。",
           },
         },
         {
@@ -371,22 +411,9 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
       async refresh(auth) {
         if (!auth || auth.type !== "oauth") return undefined
         const md = auth.metadata && typeof auth.metadata === "object" ? auth.metadata : {}
-        if (md.source === "codex-cli" || md.source === "magpie-codex") {
-          try {
-            const local = readLocalCodexAuth(md.authPath || defaultCodexAuthPath())
-            if (local && local.accessToken && local.accessToken !== auth.access) {
-              return {
-                access: local.accessToken,
-                refresh: "",
-                expires: local.expires,
-                accountId: local.email || local.accountId || auth.accountId,
-                metadata: { ...md, accountId: local.accountId, email: local.email, plan: local.plan, idToken: local.idToken },
-              }
-            }
-          } catch {}
-          // Borrowed local login: never burn Codex Desktop / Magpie's rotating refresh token.
-          return undefined
-        }
+        // An imported Codex CLI login is never refreshed with Codex's own rotating refresh token;
+        // when it expires the user imports again.
+        if (md.source === "codex-cli" || md.source === "magpie-codex") return undefined
         if (!auth.refresh) return undefined
         const next = await refreshOAuthToken(auth.refresh)
         return {
@@ -400,7 +427,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
 
       async usage(getAuth, _provider, { signal } = {}) {
         const stored = await getAuth()
-        const cred = await resolveUpstreamCredential(stored, { allowLocalFallback: false, signal })
+        const cred = await resolveUpstreamCredential(stored, { signal })
         if (!cred) return { error: "not signed in", signIn: "kept" }
         await persistRefreshedAuth(stored, cred)
         try {
@@ -442,7 +469,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
 
       async loader(getAuth) {
         const stored = await getAuth()
-        const cred = await resolveUpstreamCredential(stored, { allowLocalFallback: true })
+        const cred = await resolveUpstreamCredential(stored)
         if (!cred) return {}
         await persistRefreshedAuth(stored, cred)
 
@@ -456,7 +483,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             const signal = init.signal || (input instanceof Request ? input.signal : undefined)
 
             const freshStored = await getAuth().catch(() => stored)
-            const liveCred = (await resolveUpstreamCredential(freshStored, { allowLocalFallback: true, signal })) || cred
+            const liveCred = (await resolveUpstreamCredential(freshStored, { signal })) || cred
             await persistRefreshedAuth(freshStored, liveCred)
 
             if (method === "GET" && /\/models\/?$/i.test(pathname)) {
@@ -536,7 +563,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
     provider: {
       id: PROVIDER_ID,
       async models(provider, { auth, signal } = {}) {
-        const cred = await resolveUpstreamCredential(auth, { allowLocalFallback: false, signal }).catch(() => null)
+        const cred = await resolveUpstreamCredential(auth, { signal }).catch(() => null)
         if (!cred) return provider.models
         try {
           const live = await listLiveModels(cred, { signal })

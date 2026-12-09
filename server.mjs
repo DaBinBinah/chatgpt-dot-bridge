@@ -179,10 +179,10 @@ export function createDotGateway({
             source: manual.source || "manual",
           },
         },
-        { allowLocalFallback: false, fetchImpl, signal },
+        { fetchImpl, signal },
       )
     }
-    return resolveUpstreamCredential(null, { allowLocalFallback: true, fetchImpl, signal })
+    return null
   }
 
   async function upstreamSummary(signal) {
@@ -197,7 +197,7 @@ export function createDotGateway({
     }
     return {
       connected: true,
-      source: store.get().upstreamAuth ? store.get().upstreamAuth.source || "manual" : "codex-cli",
+      source: store.get().upstreamAuth?.source || "manual",
       email: cred.email || "",
       accountId: cred.accountId || "",
       plan: cred.plan || "",
@@ -310,7 +310,18 @@ export function createDotGateway({
             return sendJSON(res, 404, { error: `未找到本地 Codex 登录文件: ${defaultCodexAuthPath()}` })
           }
           const models = await listLiveModels(local, { fetchImpl, signal: reqCtl.signal })
-          store.update({ upstreamAuth: null })
+          store.update({
+            upstreamAuth: {
+              accessToken: local.accessToken,
+              refreshToken: "",
+              idToken: local.idToken || "",
+              accountId: local.accountId || "",
+              email: local.email || "",
+              plan: local.plan || "",
+              expires: local.expires || 0,
+              source: "codex-cli",
+            },
+          })
           if (models.length) store.syncModels(models)
           const rateLimits = await readAccountRateLimits(local, { fetchImpl, signal: reqCtl.signal }).catch(() => null)
           return sendJSON(res, 200, {
@@ -621,7 +632,7 @@ export function createDotGateway({
       if (!cred) {
         return sendJSON(res, 401, {
           error: {
-            message: `Codex upstream credentials unavailable. Sign in to Codex Desktop/CLI (${defaultCodexAuthPath()}) or configure a token in the ChatGPT Dot UI.`,
+            message: "ChatGPT Dot is not signed in. Open the ChatGPT Dot console and import your Codex login or set a token.",
             type: "authentication_error",
           },
         })
@@ -744,6 +755,16 @@ export async function startServer({
   }
 
   const handle = { ...gw, port: gw.server.address()?.port ?? actualPort }
+  let stopped = false
+  let reclaimTimer = null
+  handle.stop = () => {
+    stopped = true
+    if (reclaimTimer) clearInterval(reclaimTimer)
+    try {
+      handle.server?.closeAllConnections?.()
+      handle.server?.close?.()
+    } catch {}
+  }
 
   // Inside Magpie's plugin host (silentOnBusy), close the local HTTP server when the host's
   // stdin pipe ends on reload so the replacement host can reclaim the port immediately.
@@ -763,7 +784,7 @@ export async function startServer({
   if (reused && silentOnBusy && actualPort > 0) {
     let claiming = false
     const timer = setInterval(async () => {
-      if (handle.server?.listening) {
+      if (stopped || handle.server?.listening) {
         clearInterval(timer)
         return
       }
@@ -771,6 +792,11 @@ export async function startServer({
       claiming = true
       try {
         const bound = await tryBindFresh()
+        if (stopped) {
+          bound.server.close()
+          clearInterval(timer)
+          return
+        }
         handle.server = bound.server
         handle.store = bound.store
         handle.uiToken = bound.uiToken
@@ -782,6 +808,7 @@ export async function startServer({
         claiming = false
       }
     }, 2000)
+    reclaimTimer = timer
     timer.unref?.()
   }
 

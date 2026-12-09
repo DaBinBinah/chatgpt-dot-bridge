@@ -5,10 +5,10 @@ import path from "node:path"
 import fs from "node:fs"
 import http from "node:http"
 import { normalizeEffort, normalizeServiceTier, stripProviderPrefix, RPC_METHODS } from "../lib/constants.mjs"
-import { decodeJwtPayload, extractTokenMeta, parseCodexAuthText, readMagpieCodexAuth, resolveUpstreamCredential } from "../lib/auth.mjs"
+import { decodeJwtPayload, extractTokenMeta, parseCodexAuthText, readLocalCodexAuth, resolveUpstreamCredential } from "../lib/auth.mjs"
 import { AeonChildSessionManager } from "../lib/aeon-client.mjs"
 import { parseResponsesRequest, parseChatRequest, parseAnthropicRequest, executeProtocolRequest } from "../lib/translator.mjs"
-import { createDotGateway } from "../server.mjs"
+import { createDotGateway, startServer } from "../server.mjs"
 import { CodexAeonPlugin } from "../index.mjs"
 
 function makeFakeJwt(payload) {
@@ -776,6 +776,7 @@ test("Local gateway HTTP server serves UI, /v1/models, /v1/responses, /v1/chat/c
   await new Promise((r) => gw.server.listen(0, "127.0.0.1", r))
   const port = gw.server.address().port
   const base = `http://127.0.0.1:${port}`
+  const key = { Authorization: `Bearer ${gw.store.activeCallerKey()}` }
 
   try {
     // 1. UI HTML
@@ -791,7 +792,7 @@ test("Local gateway HTTP server serves UI, /v1/models, /v1/responses, /v1/chat/c
     assert.ok(!html.includes("__UI_TOKEN_PLACEHOLDER__"))
 
     // 2. /v1/models
-    const mRes = await fetch(`${base}/v1/models`)
+    const mRes = await fetch(`${base}/v1/models`, { headers: key })
     assert.equal(mRes.status, 200)
     const mJson = await mRes.json()
     assert.equal(mJson.object, "list")
@@ -800,7 +801,7 @@ test("Local gateway HTTP server serves UI, /v1/models, /v1/responses, /v1/chat/c
     // 3. /v1/responses non-stream with service_tier: "priority" -> normalized "fast"
     const rRes = await fetch(`${base}/v1/responses`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...key },
       body: JSON.stringify({ model: "gpt-6.2-astra", reasoning: { effort: "ultra" }, service_tier: "priority", input: "hi", stream: false }),
     })
     assert.equal(rRes.status, 200)
@@ -812,7 +813,7 @@ test("Local gateway HTTP server serves UI, /v1/models, /v1/responses, /v1/chat/c
     // 4. /v1/chat/completions stream with X-Codex-Service-Tier: fast
     const cRes = await fetch(`${base}/v1/chat/completions`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "X-Codex-Service-Tier": "fast" },
+      headers: { "Content-Type": "application/json", "X-Codex-Service-Tier": "fast", ...key },
       body: JSON.stringify({ model: "gpt-6.2-sol", messages: [{ role: "user", content: "hi" }], stream: true }),
     })
     assert.equal(cRes.status, 200)
@@ -824,7 +825,7 @@ test("Local gateway HTTP server serves UI, /v1/models, /v1/responses, /v1/chat/c
     // 5. /v1/messages non-stream
     const aRes = await fetch(`${base}/v1/messages`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-api-key": gw.store.activeCallerKey() },
       body: JSON.stringify({ model: "gpt-6.2-astra", messages: [{ role: "user", content: "hi" }], stream: false }),
     })
     assert.equal(aRes.status, 200)
@@ -924,7 +925,7 @@ test("Local gateway rejects foreign Origin / Host (CSRF + DNS rebinding) and kee
     assert.equal(rebound.status, 403)
     assert.ok(!rebound.body.includes(gw.uiToken))
 
-    const own = await fetch(`${base}/v1/models`, { headers: { Origin: base } })
+    const own = await fetch(`${base}/v1/models`, { headers: { Origin: base, Authorization: `Bearer ${gw.store.activeCallerKey()}` } })
     assert.equal(own.status, 200)
     assert.equal(own.headers.get("access-control-allow-origin"), base)
 
@@ -963,7 +964,7 @@ test("Borrowed Codex CLI login is never refreshed with its rotating refresh_toke
   }
   await resolveUpstreamCredential(
     { type: "oauth", access: jwt, refresh: "rt-owned-by-codex", expires: exp * 1000, metadata: { source: "codex-cli", authPath: "/nonexistent/auth.json" } },
-    { fetchImpl, allowLocalFallback: false },
+    { fetchImpl },
   ).catch(() => {})
   assert.equal(refreshCalls, 0)
 })
@@ -987,27 +988,104 @@ test("CodexAeonPlugin exposes valid Magpie/OpenCode provider hooks", async () =>
   assert.equal(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].name, "ChatGPT Dot · GPT-6.2-Astra")
 })
 
-test("readMagpieCodexAuth reads codex entry from Magpie logins.json", () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-aeon-logins-"))
-  const loginsPath = path.join(tmpDir, "logins.json")
-  const jwt = makeFakeJwt({
-    exp: 1800001234,
-    "https://api.openai.com/auth": { chatgpt_account_id: "acct-magpie", chatgpt_plan_type: "plus" },
+
+function withSandboxHome(fn) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "codex-aeon-home-"))
+  const saved = { HOME: process.env.HOME, CODEX_HOME: process.env.CODEX_HOME, MAGPIE_CONFIG_DIR: process.env.MAGPIE_CONFIG_DIR }
+  process.env.HOME = home
+  process.env.CODEX_HOME = path.join(home, ".codex")
+  process.env.MAGPIE_CONFIG_DIR = path.join(home, ".config", "magpie")
+  const jwt = makeFakeJwt({ exp: Math.floor(Date.now() / 1000) + 3600, "https://api.openai.com/auth": { chatgpt_account_id: "acct-sbx" } })
+  fs.mkdirSync(path.join(home, ".codex"), { recursive: true })
+  fs.writeFileSync(path.join(home, ".codex", "auth.json"), JSON.stringify({ tokens: { access_token: jwt, refresh_token: "rt-codex", account_id: "acct-sbx" } }))
+  fs.mkdirSync(path.join(home, ".config", "magpie"), { recursive: true })
+  fs.writeFileSync(path.join(home, ".config", "magpie", "logins.json"), JSON.stringify([{ id: "1", agent: "codex", auth: { tokens: { access_token: jwt } } }]))
+  const restore = () => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+  return Promise.resolve().then(() => fn(home)).finally(restore)
+}
+
+test("Signed out: loader, server and gateway never fall back to ~/.codex/auth.json or magpie's logins.json", async () => {
+  await withSandboxHome(async (home) => {
+    assert.equal(await resolveUpstreamCredential(null), null)
+    const hooks = await CodexAeonPlugin({ magpie: { option: () => false } }, { localProxy: false })
+    assert.deepEqual(await hooks.auth.loader(async () => undefined), {})
+
+    const { fetchImpl } = makeMockAsbFetch()
+    const gw = createDotGateway({ port: 0, statePath: path.join(home, "state.json"), fetchImpl })
+    await new Promise((r) => gw.server.listen(0, "127.0.0.1", r))
+    const base = `http://127.0.0.1:${gw.server.address().port}`
+    try {
+      const health = await (await fetch(`${base}/health`)).json()
+      assert.equal(health.upstream.connected, false)
+      const r = await fetch(`${base}/v1/models`, { headers: { Authorization: `Bearer ${gw.store.activeCallerKey()}` } })
+      assert.equal(r.status, 401)
+
+      // Explicit import stores the login as the plugin's own credential, without Codex's refresh token.
+      const sync = await fetch(`${base}/api/ui/auth/sync-local`, { method: "POST", headers: { "X-UI-Token": gw.uiToken } })
+      assert.equal(sync.status, 200)
+      assert.equal(gw.store.get().upstreamAuth.source, "codex-cli")
+      assert.equal(gw.store.get().upstreamAuth.refreshToken, "")
+      assert.equal((await (await fetch(`${base}/health`)).json()).upstream.connected, true)
+    } finally {
+      gw.server.close()
+    }
+    assert.ok(readLocalCodexAuth(path.join(home, ".codex", "auth.json")))
   })
-  fs.writeFileSync(
-    loginsPath,
-    JSON.stringify([
-      { id: "1", agent: "claude", user: "a@b.c", auth: {} },
-      { id: "2", agent: "codex", user: "iris@example.com", plan: "plus", auth: { tokens: { access_token: jwt, account_id: "acct-magpie" } } },
-    ]),
-  )
+})
+
+test("Local gateway requires a caller key by default, including state saved by older versions", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-aeon-key-"))
+  const statePath = path.join(tmpDir, "state.json")
+  fs.writeFileSync(statePath, JSON.stringify({ version: 1, requireCallerKey: false }))
+  const { fetchImpl } = makeMockAsbFetch()
+  const gw = createDotGateway({ port: 0, statePath, fetchImpl })
+  gw.store.update({ upstreamAuth: { accessToken: "mock-jwt", accountId: "acct-mock", source: "manual" } })
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r))
+  const base = `http://127.0.0.1:${gw.server.address().port}`
   try {
-    const got = readMagpieCodexAuth(loginsPath)
-    assert.ok(got)
-    assert.equal(got.source, "magpie-codex")
-    assert.equal(got.email, "iris@example.com")
-    assert.equal(got.accountId, "acct-magpie")
+    assert.equal(gw.store.get().requireCallerKey, true)
+    const body = JSON.stringify({ model: "gpt-6.2-astra", messages: [{ role: "user", content: "hi" }] })
+    const noKey = await fetch(`${base}/v1/chat/completions`, { method: "POST", headers: { "Content-Type": "application/json" }, body })
+    assert.equal(noKey.status, 401)
+    const badKey = await fetch(`${base}/v1/models`, { headers: { Authorization: "Bearer sk-anything" } })
+    assert.equal(badKey.status, 401)
+    const ok = await fetch(`${base}/v1/models`, { headers: { Authorization: `Bearer ${gw.store.activeCallerKey()}` } })
+    assert.equal(ok.status, 200)
+  } finally {
+    gw.server.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test("startServer handle.stop closes the gateway and keeps it closed", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-aeon-stop-"))
+  try {
+    const svc = await startServer({ port: 0, statePath: path.join(tmpDir, "state.json") })
+    const port = svc.server.address().port
+    assert.equal((await fetch(`http://127.0.0.1:${port}/health`)).status, 200)
+    svc.stop()
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(svc.server.listening, false)
+    await assert.rejects(fetch(`http://127.0.0.1:${port}/health`))
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
+})
+
+test("local_proxy option off keeps the local gateway from starting", async () => {
+  const probe = http.createServer()
+  await new Promise((r) => probe.listen(0, "127.0.0.1", r))
+  const port = probe.address().port
+  await new Promise((r) => probe.close(r))
+  const asked = []
+  await CodexAeonPlugin({ magpie: { option: (id, key) => (asked.push(`${id}/${key}`), false) } }, { port })
+  await new Promise((r) => setTimeout(r, 100))
+  assert.ok(asked.includes("codex-aeon/local_proxy"))
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/health`))
 })

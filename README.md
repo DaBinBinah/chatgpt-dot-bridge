@@ -7,6 +7,8 @@
 [yetone/magpie](https://github.com/yetone/magpie) 的 **ChatGPT Dot**（Codex Cloud `aeon_child`）供应商插件与可视化测试控制台。
 
 > ⚠️ 非官方插件，与 OpenAI 无关。走 Codex Cloud 私有协议，使用你自己的 ChatGPT（Codex）登录，账号风险自负。
+>
+> 用量计入你 ChatGPT 订阅的 Codex 额度（与 Codex 共用同一组 5 小时 / 7 天窗口）。
 
 将 Codex Cloud App Server Backend（`https://codex-cloud-backend.chatgpt.com/grpc`）的 `aeon_child` 实时流协议（`ThreadService/Prewarm` → `ThreadService/Attach` (`application/x-ndjson`) → `ThreadService/AddUserMessage`）原生接入 Magpie，同时提供：
 
@@ -52,8 +54,10 @@ npm start
 
 - 本地网关只监听 `127.0.0.1`，校验 `Host`（防 DNS rebinding）与 `Origin`（拒绝任何外部网页跨站调用）；Magpie 沙箱页面（`Origin: null`）只能读取精简的 `/health`，以及携带页面令牌调用 `/api/ui/*`；控制台 HTML 不会向 `null` 来源暴露令牌。
 - 控制台 `/api/ui/*` 需要每次启动随机生成的 UI Token。
-- 若通过 `CODEX_AEON_HOST` 绑定到非回环地址，`/v1/*` 强制要求 `cae_...` 调用密钥。
-- 借用 `~/.codex/auth.json` / Magpie Codex 登录时只读取 access token，绝不使用其 refresh token 续期（避免把 Codex CLI / Desktop 的登录挤掉）。
+- `/v1/*` 默认要求控制台「访问密钥」里的 `cae_...` 密钥（`Authorization: Bearer` 或 `x-api-key`）；绑定到非回环地址时强制要求。
+- 只使用插件自己保存的登录：只有在你选择导入时才读取一次 `~/.codex/auth.json`，之后不再读取；不会读取 Magpie 自己的登录库。未登录时插件和网关都不提供服务。
+- 导入的 Codex 登录只保存 access token，绝不使用其 refresh token 续期（避免把 Codex CLI / Desktop 的登录挤掉），过期后重新导入即可。
+- 插件选项 `local_proxy` 关闭后，本地网关与测试台立即停止。
 - 凭据不写入日志；`/health` 不返回邮箱或 token。
 - Magpie 重载插件时，旧进程会释放 14326 端口，新进程自动接管，不会出现端口被占导致控制台打不开。
 
