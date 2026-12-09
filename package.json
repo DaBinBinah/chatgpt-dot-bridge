@@ -1,0 +1,104 @@
+{
+  "name": "chatgpt-dot-bridge",
+  "version": "0.1.0",
+  "description": "Unofficial Magpie provider plugin for ChatGPT dot / Codex Cloud (aeon_child threads): OpenAI Responses, Chat Completions and Anthropic Messages, with a local gateway and live test console.",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": {
+    "./server": "./opencode.mjs",
+    ".": "./index.mjs"
+  },
+  "files": [
+    "package.json",
+    "README.md",
+    "opencode.mjs",
+    "index.mjs",
+    "server.mjs",
+    "lib",
+    "page",
+    "panel",
+    "ui",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/codex-aeon.test.mjs"
+  },
+  "engines": {
+    "node": ">=22",
+    "magpie": ">=0.1.1340"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "chatgpt-dot-bridge",
+    "chatgpt",
+    "dot",
+    "codex-aeon",
+    "codex",
+    "aeon_child",
+    "openai-responses"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "ChatGPT Dot",
+    "summary": {
+      "en": "Unofficial ChatGPT dot / Codex Cloud provider: uses your ChatGPT (Codex) sign-in over the private aeon_child thread protocol (ThreadService/Attach NDJSON + AddUserMessage) to serve OpenAI Responses, Chat Completions and Anthropic Messages, with live models, 5h/7d quota card, native tool calls, Fast/Flex tiers and a local gateway + test console on 127.0.0.1:14326. Not affiliated with OpenAI; private protocol, use at your own account risk.",
+      "zh": "非官方 ChatGPT dot / Codex Cloud 供应商插件：使用你的 ChatGPT（Codex）登录，通过私有 aeon_child 线程协议（ThreadService/Attach 实时 NDJSON + AddUserMessage）提供 OpenAI Responses、OpenAI 兼容与 Anthropic 兼容接口，支持实时模型列表、5h/7d 额度卡片、原生工具调用、Fast/Flex 速度档位，并内置 127.0.0.1:14326 本地网关与测试台。与 OpenAI 无关，走私有协议，账号风险自负。"
+    },
+    "page": {
+      "title": "ChatGPT Dot",
+      "titles": {
+        "en": "ChatGPT Dot",
+        "zh": "ChatGPT Dot"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 14326,
+        "option": "port"
+      },
+      "keepAlive": true
+    },
+    "panels": [
+      {
+        "slot": "provider",
+        "title": "ChatGPT Dot Test",
+        "titles": {
+          "en": "ChatGPT Dot Live Test",
+          "zh": "ChatGPT Dot 实时测试"
+        },
+        "file": "panel/index.html"
+      }
+    ],
+    "actions": [
+      {
+        "id": "open-console",
+        "menu": "provider",
+        "title": "ChatGPT Dot Console",
+        "titles": {
+          "en": "Open ChatGPT Dot Console",
+          "zh": "打开 ChatGPT Dot 控制台"
+        }
+      }
+    ],
+    "permissions": [
+      "providers:list"
+    ],
+    "options": {
+      "port": 14326
+    },
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMDAgMTAwIj48cmVjdCB4PSI0IiB5PSI0IiB3aWR0aD0iOTIiIGhlaWdodD0iOTIiIHJ4PSIyMiIgZmlsbD0iIzE0MTgyNCIvPjxwYXRoIGQ9Ik01MCAyMEw3NyAzNVY2NUw1MCA4MEwyMyA2NVYzNVoiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzk4YThjMCIgc3Ryb2tlLXdpZHRoPSI1IiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+PHBhdGggZD0iTTIzIDM1TDUwIDUwTDc3IDM1TTUwIDUwVjgwIiBmaWxsPSJub25lIiBzdHJva2U9IiM2MGE1ZmEiIHN0cm9rZS13aWR0aD0iNSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+PGNpcmNsZSBjeD0iNTAiIGN5PSI1MCIgcj0iNiIgZmlsbD0iI2ZmZmZmZiIvPjwvc3ZnPg=="
+  },
+  "author": "DaBinBinah",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DaBinBinah/chatgpt-dot-bridge.git"
+  },
+  "homepage": "https://github.com/DaBinBinah/chatgpt-dot-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/DaBinBinah/chatgpt-dot-bridge/issues"
+  }
+}
