@@ -510,7 +510,9 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
               type: "success",
               provider: PROVIDER_ID,
               access: parsed.accessToken,
-              refresh: parsed.refreshToken || "",
+              // Never store Codex CLI/Desktop's rotating refresh_token from an imported auth.json:
+              // spending it would rotate the token and sign Codex out on its next refresh.
+              refresh: "",
               expires: parsed.expires || 0,
               accountId: parsed.email || parsed.accountId || "codex-imported",
               metadata: {
@@ -520,7 +522,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
                 userId: parsed.userId,
                 isFedramp: Boolean(parsed.isFedramp),
                 idToken: parsed.idToken,
-                source: "import",
+                source: "codex-cli",
               },
             })
           } catch (err) {
@@ -535,7 +537,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
         const md = auth.metadata && typeof auth.metadata === "object" ? auth.metadata : {}
         // An imported Codex CLI login is never refreshed with Codex's own rotating refresh token;
         // when it expires the user imports again.
-        if (md.source === "codex-cli" || md.source === "magpie-codex") return undefined
+        if (md.source === "codex-cli" || md.source === "magpie-codex" || md.source === "import") return undefined
         if (!auth.refresh) return undefined
         const next = await refreshOAuthToken(auth.refresh)
         return {

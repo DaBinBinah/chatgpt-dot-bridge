@@ -1548,7 +1548,7 @@ test("Concurrent OAuth refresh shares a single in-flight request (no double-spen
     access: expiredJwt,
     refresh: `rt-singleflight-${Date.now()}`,
     expires: Date.now() - 60_000,
-    metadata: { source: "import" },
+    metadata: { source: "oauth" },
   }
   const [a, b, c] = await Promise.all([
     resolveUpstreamCredential(stored, { fetchImpl }),
@@ -1776,4 +1776,89 @@ test("Fast mode end-to-end: toMagpieServiceTiers, Anthropic speed+auto resolutio
     { defaultServiceTier: "fast" },
   )
   assert.equal(anthAuto.serviceTier, "fast")
+})
+
+test("auth.import() of Codex auth.json drops rotating refresh_token and auth.refresh() makes no OAuth request", async () => {
+  const prevDisable = process.env.CODEX_AEON_DISABLE_LOCAL_SERVER
+  const prevFetch = globalThis.fetch
+  process.env.CODEX_AEON_DISABLE_LOCAL_SERVER = "1"
+  const oauthCalls = []
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    if (u.includes("auth.openai.com/oauth/token")) {
+      oauthCalls.push({ url: u, body: init?.body })
+      throw new Error("OAuth refresh must never be called for imported Codex auth.json")
+    }
+    if (u.includes("codex-cloud-backend.chatgpt.com/grpc") || u.includes("ListModels")) {
+      return new Response(JSON.stringify({ data: { values: [{ id: "gpt-6.2-astra", displayName: "GPT-6.2 Astra" }] } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    }
+    throw new Error(`Unexpected fetch: ${u}`)
+  }
+  try {
+    const hooks = await CodexAeonPlugin({
+      magpie: { option: () => false },
+    })
+    const accessToken = makeFakeJwt({
+      email: "codex-import@example.com",
+      exp: Math.floor(Date.now() / 1000) + 3600,
+      "https://api.openai.com/auth": {
+        chatgpt_account_id: "acct-imported",
+        chatgpt_plan_type: "plus",
+      },
+    })
+    const authJson = JSON.stringify({
+      tokens: {
+        access_token: accessToken,
+        refresh_token: "rt-codex-cli-never-spend",
+        account_id: "acct-imported",
+      },
+    })
+
+    const results = await hooks.auth.import([authJson])
+    assert.equal(results.length, 1)
+    assert.equal(results[0].type, "success")
+    assert.equal(results[0].refresh, "")
+    assert.equal(results[0].metadata?.source, "codex-cli")
+
+    const refreshed = await hooks.auth.refresh({
+      type: "oauth",
+      access: results[0].access,
+      refresh: results[0].refresh,
+      expires: results[0].expires,
+      accountId: results[0].accountId,
+      metadata: results[0].metadata,
+    })
+    assert.equal(refreshed, undefined)
+
+    // Legacy stored credentials with source: "import" also never spend refresh_token
+    const legacyRefreshed = await hooks.auth.refresh({
+      type: "oauth",
+      access: results[0].access,
+      refresh: "rt-legacy-imported",
+      expires: Date.now() - 1000,
+      accountId: results[0].accountId,
+      metadata: { ...results[0].metadata, source: "import" },
+    })
+    assert.equal(legacyRefreshed, undefined)
+
+    const resolvedLegacy = await resolveUpstreamCredential(
+      {
+        type: "oauth",
+        access: results[0].access,
+        refresh: "rt-legacy-imported",
+        expires: Date.now() - 1000,
+        metadata: { ...results[0].metadata, source: "import" },
+      },
+      { forceRefresh: true },
+    )
+    assert.equal(resolvedLegacy.refreshToken, "")
+    assert.equal(oauthCalls.length, 0)
+  } finally {
+    globalThis.fetch = prevFetch
+    if (prevDisable === undefined) delete process.env.CODEX_AEON_DISABLE_LOCAL_SERVER
+    else process.env.CODEX_AEON_DISABLE_LOCAL_SERVER = prevDisable
+  }
 })
