@@ -545,22 +545,40 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
               parsed = parseChatRequest(body, defaults)
             }
 
-            return executeProtocolRequest(parsed, liveCred, {
-              warmPool,
-              signal,
-              onComplete({ model, usage }) {
-                if (usage && typeof magpie?.usage === "function") {
-                  try {
-                    magpie.usage(PROVIDER_ID, {
-                      model,
-                      inputTokens: usage.inputTokens,
-                      cachedInputTokens: usage.cachedInputTokens,
-                      outputTokens: usage.outputTokens,
-                    })
-                  } catch {}
+            const runWithCred = (activeCred) =>
+              executeProtocolRequest(parsed, activeCred, {
+                warmPool,
+                signal,
+                onComplete({ model, usage }) {
+                  if (usage && typeof magpie?.usage === "function") {
+                    try {
+                      magpie.usage(PROVIDER_ID, {
+                        model,
+                        inputTokens: usage.inputTokens,
+                        cachedInputTokens: usage.cachedInputTokens,
+                        outputTokens: usage.outputTokens,
+                      })
+                    } catch {}
+                  }
+                },
+              })
+
+            try {
+              return await runWithCred(liveCred)
+            } catch (err) {
+              const isAuthErr = err?.httpStatus === 401 || err?.signIn === "expired"
+              if (isAuthErr && liveCred.refreshToken && !signal?.aborted) {
+                const renewed = await resolveUpstreamCredential(freshStored || stored, {
+                  forceRefresh: true,
+                  signal,
+                }).catch(() => null)
+                if (renewed?.accessToken && renewed.accessToken !== liveCred.accessToken) {
+                  await persistRefreshedAuth(freshStored || stored, renewed)
+                  return await runWithCred(renewed)
                 }
-              },
-            })
+              }
+              throw err
+            }
           },
         }
       },
@@ -602,9 +620,4 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
       },
     },
   }
-}
-
-export default {
-  id: PROVIDER_ID,
-  server: CodexAeonPlugin,
 }

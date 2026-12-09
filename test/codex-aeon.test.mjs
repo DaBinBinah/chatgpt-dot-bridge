@@ -1520,3 +1520,40 @@ test("/responses/compact returns HTTP 404 unsupported_endpoint instead of misrou
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+test("Plugin entrypoints export only functions (OpenCode 1.x + Magpie contract)", async () => {
+  const idxMod = await import("../index.mjs")
+  const ocMod = await import("../opencode.mjs")
+  assert.deepEqual(Object.keys(idxMod), ["CodexAeonPlugin"])
+  assert.deepEqual(Object.keys(ocMod), ["CodexAeonPlugin"])
+  assert.equal(typeof idxMod.CodexAeonPlugin, "function")
+  assert.equal(typeof ocMod.CodexAeonPlugin, "function")
+})
+
+test("Concurrent OAuth refresh shares a single in-flight request (no double-spend of rotating refresh_token)", async () => {
+  const expiredJwt = makeFakeJwt({ exp: Math.floor(Date.now() / 1000) - 60 })
+  const freshJwt = makeFakeJwt({ exp: Math.floor(Date.now() / 1000) + 3600, "https://api.openai.com/auth": { chatgpt_account_id: "acct-sf" } })
+  let refreshCalls = 0
+  const fetchImpl = async () => {
+    refreshCalls += 1
+    await new Promise((r) => setTimeout(r, 30))
+    return Response.json({ access_token: freshJwt, refresh_token: "rt-next-sf", expires_in: 3600 })
+  }
+  const stored = {
+    type: "oauth",
+    access: expiredJwt,
+    refresh: `rt-singleflight-${Date.now()}`,
+    expires: Date.now() - 60_000,
+    metadata: { source: "import" },
+  }
+  const [a, b, c] = await Promise.all([
+    resolveUpstreamCredential(stored, { fetchImpl }),
+    resolveUpstreamCredential(stored, { fetchImpl }),
+    resolveUpstreamCredential(stored, { fetchImpl }),
+  ])
+  assert.equal(refreshCalls, 1)
+  assert.equal(a.accessToken, freshJwt)
+  assert.equal(b.accessToken, freshJwt)
+  assert.equal(c.accessToken, freshJwt)
+  assert.equal(a.refreshToken, "rt-next-sf")
+})

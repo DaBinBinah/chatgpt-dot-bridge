@@ -1,1 +1,1 @@
-export { CodexAeonPlugin, default } from "./index.mjs"
+export { CodexAeonPlugin } from "./index.mjs"
