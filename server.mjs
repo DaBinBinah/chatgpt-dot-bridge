@@ -176,6 +176,8 @@ export function createDotGateway({
             accountId: manual.accountId || "",
             email: manual.email || "",
             plan: manual.plan || "",
+            userId: manual.userId || "",
+            isFedramp: Boolean(manual.isFedramp),
             source: manual.source || "manual",
           },
         },
@@ -318,10 +320,13 @@ export function createDotGateway({
               accountId: local.accountId || "",
               email: local.email || "",
               plan: local.plan || "",
+              userId: local.userId || "",
+              isFedramp: Boolean(local.isFedramp),
               expires: local.expires || 0,
               source: "codex-cli",
             },
           })
+          sessionManager.clear()
           if (models.length) store.syncModels(models)
           const rateLimits = await readAccountRateLimits(local, { fetchImpl, signal: reqCtl.signal }).catch(() => null)
           return sendJSON(res, 200, {
@@ -339,6 +344,7 @@ export function createDotGateway({
           const accessToken = String(body.accessToken || "").trim()
           if (!accessToken) {
             store.update({ upstreamAuth: null })
+            sessionManager.clear()
             return sendJSON(res, 200, { ok: true, upstream: await upstreamSummary(reqCtl.signal) })
           }
           const meta = extractTokenMeta(accessToken, "", String(body.accountId || "").trim())
@@ -348,11 +354,14 @@ export function createDotGateway({
             accountId: meta.accountId,
             email: meta.email,
             plan: meta.plan,
+            userId: meta.userId,
+            isFedramp: Boolean(meta.isFedramp),
             expires: meta.expires,
             source: "manual",
           }
           await listLiveModels(cred, { fetchImpl, signal: reqCtl.signal })
           store.update({ upstreamAuth: cred })
+          sessionManager.clear()
           return sendJSON(res, 200, {
             ok: true,
             upstream: await upstreamSummary(reqCtl.signal),
@@ -645,6 +654,16 @@ export function createDotGateway({
         const selected = s.models.filter((m) => m.selected)
         const list = selected.length ? selected : s.models.length ? s.models : DEFAULT_MODELS
         return sendJSON(res, 200, buildModelsListResponse(list))
+      }
+
+      if (method === "POST" && (pathname === "/v1/responses/compact" || pathname === "/responses/compact")) {
+        return sendJSON(res, 404, {
+          error: {
+            message: "Server-side /responses/compact is not supported by ChatGPT Dot; fall back to local history compaction.",
+            type: "invalid_request_error",
+            code: "unsupported_endpoint",
+          },
+        }, req)
       }
 
       if (

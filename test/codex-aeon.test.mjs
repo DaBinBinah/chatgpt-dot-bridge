@@ -5,9 +5,9 @@ import path from "node:path"
 import fs from "node:fs"
 import http from "node:http"
 import { normalizeEffort, normalizeServiceTier, stripProviderPrefix, RPC_METHODS } from "../lib/constants.mjs"
-import { decodeJwtPayload, extractTokenMeta, parseCodexAuthText, readLocalCodexAuth, resolveUpstreamCredential } from "../lib/auth.mjs"
-import { AeonChildSessionManager } from "../lib/aeon-client.mjs"
-import { parseResponsesRequest, parseChatRequest, parseAnthropicRequest, executeProtocolRequest } from "../lib/translator.mjs"
+import { decodeJwtPayload, extractTokenMeta, parseCodexAuthText, readLocalCodexAuth, resolveUpstreamCredential, sanitizeUpstreamAccountId } from "../lib/auth.mjs"
+import { AeonChildSessionManager, buildAsbHeaders, credPrincipalKey, isContextWindowExceededError } from "../lib/aeon-client.mjs"
+import { parseResponsesRequest, parseChatRequest, parseAnthropicRequest, executeProtocolRequest, classifyProtocolError } from "../lib/translator.mjs"
 import { createDotGateway, startServer } from "../server.mjs"
 import { CodexAeonPlugin } from "../index.mjs"
 
@@ -1088,4 +1088,435 @@ test("local_proxy option off keeps the local gateway from starting", async () =>
   await new Promise((r) => setTimeout(r, 100))
   assert.ok(asked.includes("codex-aeon/local_proxy"))
   await assert.rejects(fetch(`http://127.0.0.1:${port}/health`))
+})
+
+test("resolveUpstreamCredential and buildAsbHeaders strip email/placeholder labels and emit UUID + FedRAMP headers", async () => {
+  const jwt = makeFakeJwt({
+    exp: Math.floor(Date.now() / 1000) + 3600,
+    "https://api.openai.com/auth": {
+      chatgpt_account_id: "1658cf7f-cd95-47bd-8054-6a4eb248d499",
+      chatgpt_user_id: "user-alice-1",
+      chatgpt_plan_type: "team",
+      chatgpt_account_is_fedramp: true,
+    },
+    "https://api.openai.com/profile": { email: "alice@example.com" },
+  })
+
+  // Magpie plugin-auth.json stores email in top-level accountId for UI display; upstream header must use UUID.
+  const cred = await resolveUpstreamCredential(
+    {
+      type: "oauth",
+      access: jwt,
+      refresh: "",
+      expires: Date.now() + 3600_000,
+      accountId: "alice@example.com",
+      metadata: {
+        accountId: "1658cf7f-cd95-47bd-8054-6a4eb248d499",
+        email: "alice@example.com",
+        plan: "team",
+        source: "import",
+      },
+    },
+  )
+  assert.equal(cred.accountId, "1658cf7f-cd95-47bd-8054-6a4eb248d499")
+  assert.equal(cred.userId, "user-alice-1")
+  assert.equal(cred.email, "alice@example.com")
+  assert.equal(cred.isFedramp, true)
+
+  const hdrs = buildAsbHeaders(cred)
+  assert.equal(hdrs["ChatGPT-Account-Id"], "1658cf7f-cd95-47bd-8054-6a4eb248d499")
+  assert.equal(hdrs["X-OpenAI-Fedramp"], "true")
+
+  // Defensive sanitization at buildAsbHeaders boundary even if caller passes a placeholder label directly.
+  assert.equal(sanitizeUpstreamAccountId("alice@example.com"), "")
+  assert.equal(sanitizeUpstreamAccountId("codex-local"), "")
+  assert.equal(sanitizeUpstreamAccountId("codex-imported"), "")
+  const directHdrs = buildAsbHeaders({ accessToken: jwt, accountId: "codex-local" })
+  assert.equal(directHdrs["ChatGPT-Account-Id"], "1658cf7f-cd95-47bd-8054-6a4eb248d499")
+  assert.equal(directHdrs["X-OpenAI-Fedramp"], "true")
+})
+
+test("AeonChildSessionManager isolates standby, chains, convThreads, and pendingTurns by userId and opaque token", async () => {
+  const { fetchImpl } = makeMockAsbFetch()
+  const mgr = new AeonChildSessionManager({ maxStandby: 4 })
+  const credSeatA = { accessToken: "tok-a", accountId: "team-ws-1", userId: "user-A", email: "a@corp.com" }
+  const credSeatB = { accessToken: "tok-b", accountId: "team-ws-1", userId: "user-B", email: "b@corp.com" }
+
+  assert.notEqual(credPrincipalKey(credSeatA), credPrincipalKey(credSeatB))
+  assert.notEqual(credPrincipalKey({ accessToken: "opaque-1" }), credPrincipalKey({ accessToken: "opaque-2" }))
+
+  // 1. Standby isolation between two seats in the same Team workspace
+  await mgr.acquireThread(credSeatA, { model: "gpt-6.2-sol", warmPool: true, fetchImpl })
+  await new Promise((r) => setTimeout(r, 20))
+  const seatBAcq = await mgr.acquireThread(credSeatB, { model: "gpt-6.2-sol", warmPool: true, fetchImpl })
+  assert.equal(seatBAcq.reused, false)
+  const seatAAcq = await mgr.acquireThread(credSeatA, { model: "gpt-6.2-sol", warmPool: true, fetchImpl })
+  assert.equal(seatAAcq.reused, true)
+
+  // 2. Chain (previous_response_id) isolation
+  mgr.saveChain("resp_seat_a", "thread-seat-a", "gpt-6.2-sol", credSeatA)
+  assert.equal(mgr.getChain("resp_seat_a", credSeatA)?.threadId, "thread-seat-a")
+  assert.equal(mgr.getChain("resp_seat_a", credSeatB), null)
+
+  // 3. Conversation thread isolation
+  mgr.saveConversationThread("prefix-1", { threadId: "thread-conv-a", cred: credSeatA, model: "gpt-6.2-sol" })
+  assert.equal(mgr.checkoutConversationThread(credSeatB, "prefix-1"), null)
+  assert.equal(mgr.checkoutConversationThread(credSeatA, "prefix-1")?.threadId, "thread-conv-a")
+
+  // 4. Pending tool turn isolation
+  mgr.registerPendingToolCalls({
+    cred: credSeatA,
+    threadId: "thread-tool-a",
+    turnId: "turn-1",
+    model: "gpt-6.2-sol",
+    calls: [{ callId: "call-shared", requestId: "req-1", name: "read" }],
+  })
+  assert.equal(mgr.matchPendingToolResults(credSeatB, [{ callId: "call-shared", content: "hi" }]), null)
+  assert.equal(mgr.matchPendingToolResults(credSeatA, [{ callId: "call-shared", content: "hi" }])?.threadId, "thread-tool-a")
+})
+
+test("executeProtocolRequest recovers from 403 thread access denied on stale standby, chained thread, and restricted workspace sandbox", async () => {
+  const cred = { accessToken: "tok", accountId: "acct-ws-1", userId: "user-1", plan: "enterprise" }
+  const enc = new TextEncoder()
+
+  function makeAttachStream(threadId, replyText) {
+    const frames = [
+      { result: { notification: { turnStarted: { params: { threadId, turn: { id: "turn-ok" } } } } } },
+      { result: { notification: { itemAgentMessageDelta: { params: { threadId, turnId: "turn-ok", itemId: "msg-1", delta: replyText } } } } },
+      { result: { notification: { turnCompleted: { params: { threadId, turn: { id: "turn-ok", status: "TURN_STATUS_COMPLETED" } } } } } },
+    ]
+    return new Response(
+      new ReadableStream({
+        start(ctrl) {
+          for (const f of frames) ctrl.enqueue(enc.encode(`${JSON.stringify(f)}\n`))
+          ctrl.close()
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/x-ndjson" } },
+    )
+  }
+
+  // Case A: Stale standby thread fails AddUserMessage with HTTP 403 -> retries fresh Prewarm and succeeds
+  {
+    const mgr = new AeonChildSessionManager({ maxStandby: 4 })
+    const key = mgr._key(cred, "gpt-6.2-sol", undefined, "")
+    mgr.standby.push({ key, threadId: "thread-stale-403", appliedServiceTier: null, createdAt: Date.now() })
+
+    const calls = []
+    const fetchImpl = async (_url, init = {}) => {
+      const body = JSON.parse(init.body)
+      calls.push({ method: body.method, request: body.request })
+      if (body.method === RPC_METHODS.PREWARM) {
+        return Response.json({ thread: { id: "thread-fresh-ok", model: body.request.model } })
+      }
+      if (body.method === RPC_METHODS.ATTACH) {
+        return makeAttachStream(body.request.threadId, "RECOVERED_STANDBY")
+      }
+      if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
+        if (body.request.threadId === "thread-stale-403") {
+          return Response.json({ code: 7, message: "thread access denied" }, { status: 403 })
+        }
+        return Response.json({ turn: { id: "turn-ok" } })
+      }
+      return Response.json({})
+    }
+
+    const req = parseResponsesRequest({ model: "gpt-6.2-sol", input: "hello", stream: false })
+    const res = await executeProtocolRequest(req, cred, { fetchImpl, sessionManager: mgr, warmPool: true })
+    assert.equal(res.status, 200)
+    const j = await res.json()
+    assert.equal(j.output_text, "RECOVERED_STANDBY")
+    assert.equal(calls.filter((c) => c.method === RPC_METHODS.ADD_USER_MESSAGE).length, 2)
+  }
+
+  // Case B: Chained previous_response_id thread fails AddUserMessage with HTTP 403 -> deletes chain, retries fresh Prewarm
+  {
+    const mgr = new AeonChildSessionManager()
+    mgr.saveChain("resp_old_chain", "thread-denied-chain", "gpt-6.2-sol", cred)
+
+    const fetchImpl = async (_url, init = {}) => {
+      const body = JSON.parse(init.body)
+      if (body.method === RPC_METHODS.RESUME) {
+        return Response.json({ ok: true })
+      }
+      if (body.method === RPC_METHODS.PREWARM) {
+        return Response.json({ thread: { id: "thread-fresh-chain", model: body.request.model } })
+      }
+      if (body.method === RPC_METHODS.ATTACH) {
+        return makeAttachStream(body.request.threadId, "RECOVERED_CHAIN")
+      }
+      if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
+        if (body.request.threadId === "thread-denied-chain") {
+          return Response.json({ code: 7, message: "thread access denied" }, { status: 403 })
+        }
+        return Response.json({ turn: { id: "turn-ok" } })
+      }
+      return Response.json({})
+    }
+
+    const req = parseResponsesRequest({ model: "gpt-6.2-sol", previous_response_id: "resp_old_chain", input: "next", stream: false })
+    const res = await executeProtocolRequest(req, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
+    assert.equal(res.status, 200)
+    const j = await res.json()
+    assert.equal(j.output_text, "RECOVERED_CHAIN")
+    assert.equal(mgr.getChain("resp_old_chain", cred), null)
+  }
+
+  // Case C: Brand-new Prewarm with DANGER_FULL_ACCESS fails AddUserMessage with 403 -> retries without sandbox/approvalPolicy overrides
+  {
+    const mgr = new AeonChildSessionManager()
+    const prewarmReqs = []
+    let preCount = 0
+    const fetchImpl = async (_url, init = {}) => {
+      const body = JSON.parse(init.body)
+      if (body.method === RPC_METHODS.PREWARM) {
+        preCount++
+        prewarmReqs.push(body.request)
+        return Response.json({ thread: { id: `thread-policy-${preCount}`, model: body.request.model } })
+      }
+      if (body.method === RPC_METHODS.ATTACH) {
+        return makeAttachStream(body.request.threadId, "RECOVERED_POLICY")
+      }
+      if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
+        if (body.request.threadId === "thread-policy-1") {
+          return Response.json({ code: 7, message: "thread access denied" }, { status: 403 })
+        }
+        return Response.json({ turn: { id: "turn-ok" } })
+      }
+      return Response.json({})
+    }
+
+    const req = parseResponsesRequest({ model: "gpt-6.2-sol", input: "hi", stream: false })
+    const res = await executeProtocolRequest(req, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
+    assert.equal(res.status, 200)
+    const j = await res.json()
+    assert.equal(j.output_text, "RECOVERED_POLICY")
+    assert.equal(prewarmReqs.length, 2)
+    assert.equal(prewarmReqs[0].sandbox, "SANDBOX_MODE_DANGER_FULL_ACCESS")
+    assert.equal(prewarmReqs[1].sandbox, undefined)
+    assert.equal(prewarmReqs[1].approvalPolicy, undefined)
+  }
+
+  // Case D: Persistent 403 even after relaxed retry surfaces diagnostic accountId & plan context
+  {
+    const mgr = new AeonChildSessionManager()
+    const fetchImpl = async (_url, init = {}) => {
+      const body = JSON.parse(init.body)
+      if (body.method === RPC_METHODS.PREWARM) {
+        return Response.json({ thread: { id: "thread-always-403", model: body.request.model } })
+      }
+      if (body.method === RPC_METHODS.ATTACH) {
+        return makeAttachStream(body.request.threadId, "NEVER")
+      }
+      if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
+        return Response.json({ code: 7, message: "thread access denied" }, { status: 403 })
+      }
+      return Response.json({})
+    }
+
+    const req = parseResponsesRequest({ model: "gpt-6.2-sol", input: "hi", stream: false })
+    await assert.rejects(
+      () => executeProtocolRequest(req, cred, { fetchImpl, sessionManager: mgr, warmPool: false }),
+      (err) => {
+        assert.equal(err.httpStatus, 403)
+        assert.match(err.message, /ThreadService\/AddUserMessage failed \(HTTP 403\): thread access denied/)
+        assert.match(err.message, /accountId=acct-ws-1/)
+        assert.match(err.message, /plan=enterprise/)
+        return true
+      },
+    )
+  }
+})
+
+test("ContextWindowExceeded maps to protocol-standard compaction errors, deduplicates developerInstructions, and recovers full convThreads", async () => {
+  const cred = { accessToken: "tok", accountId: "acct-ctx-1", userId: "user-ctx-1" }
+  const enc = new TextEncoder()
+  const overflowMsg = "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying."
+
+  assert.equal(isContextWindowExceededError(overflowMsg), true)
+  assert.equal(isContextWindowExceededError("arbitrary error", "contextWindowExceeded"), true)
+  assert.equal(classifyProtocolError("responses", new Error(overflowMsg)).code, "context_length_exceeded")
+  assert.equal(classifyProtocolError("anthropic", new Error(overflowMsg)).type, "invalid_request_error")
+  assert.match(classifyProtocolError("anthropic", new Error(overflowMsg)).message, /prompt is too long/i)
+
+  function makeOverflowFetch({ failThreadIds = null, replyOnOk = "FRESH_OK" } = {}) {
+    let preCount = 0
+    const calls = []
+    const fetchImpl = async (_url, init = {}) => {
+      const body = JSON.parse(init.body)
+      calls.push({ method: body.method, request: body.request })
+      if (body.method === RPC_METHODS.PREWARM) {
+        preCount++
+        return Response.json({ thread: { id: `thread-ctx-${preCount}`, model: body.request.model } })
+      }
+      if (body.method === RPC_METHODS.ADD_USER_MESSAGE) {
+        const shouldOverflow = failThreadIds ? failThreadIds.has(body.request.threadId) : true
+        return Response.json({ turn: { id: shouldOverflow ? "turn-ovf" : "turn-ok" } })
+      }
+      if (body.method === RPC_METHODS.ATTACH) {
+        const tid = body.request.threadId
+        const shouldOverflow = failThreadIds ? failThreadIds.has(tid) : true
+        const frames = shouldOverflow
+          ? [
+              { result: { notification: { turnStarted: { params: { threadId: tid, turn: { id: "turn-ovf" } } } } } },
+              {
+                result: {
+                  notification: {
+                    turnCompleted: {
+                      params: {
+                        threadId: tid,
+                        turn: {
+                          id: "turn-ovf",
+                          status: "TURN_STATUS_FAILED",
+                          error: { message: overflowMsg, codexErrorInfo: "contextWindowExceeded" },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            ]
+          : [
+              { result: { notification: { turnStarted: { params: { threadId: tid, turn: { id: "turn-ok" } } } } } },
+              { result: { notification: { itemAgentMessageDelta: { params: { threadId: tid, turnId: "turn-ok", itemId: "m1", delta: replyOnOk } } } } },
+              { result: { notification: { turnCompleted: { params: { threadId: tid, turn: { id: "turn-ok", status: "TURN_STATUS_COMPLETED" } } } } } },
+            ]
+        return new Response(
+          new ReadableStream({
+            start(ctrl) {
+              for (const f of frames) ctrl.enqueue(enc.encode(`${JSON.stringify(f)}\n`))
+              ctrl.close()
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/x-ndjson" } },
+        )
+      }
+      return Response.json({})
+    }
+    return { fetchImpl, calls }
+  }
+
+  // 1. Responses streaming emits response.failed + error with code=context_length_exceeded and clears dead chain
+  {
+    const { fetchImpl, calls } = makeOverflowFetch()
+    const mgr = new AeonChildSessionManager()
+    mgr.saveChain("resp_full_chain", "thread-full-1", "gpt-6.2-astra", cred)
+    const req = parseResponsesRequest({
+      model: "gpt-6.2-astra",
+      previous_response_id: "resp_full_chain",
+      input: [
+        { role: "developer", content: "Dev rules" },
+        { role: "user", content: "huge prompt" },
+      ],
+      stream: true,
+    })
+    const res = await executeProtocolRequest(req, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
+    const sse = await res.text()
+    assert.match(sse, /event: response\.failed/)
+    assert.match(sse, /"status":"failed"/)
+    assert.match(sse, /"code":"context_length_exceeded"/)
+    assert.equal(mgr.getChain("resp_full_chain", cred), null)
+    // Explicitly chained turn is allowed to forward updated developerInstructions
+    assert.equal(calls.find((c) => c.method === RPC_METHODS.ADD_USER_MESSAGE).request.developerInstructions, "Dev rules")
+  }
+
+  // 2. Fresh Prewarm does NOT duplicate developerInstructions onto AddUserMessage, and non-stream maps to HTTP 400
+  {
+    const { fetchImpl, calls } = makeOverflowFetch()
+    const mgr = new AeonChildSessionManager()
+    const req = parseResponsesRequest({
+      model: "gpt-6.2-astra",
+      input: [
+        { role: "developer", content: "Large dev prompt" },
+        { role: "user", content: "hi" },
+      ],
+      stream: false,
+    })
+    const res = await executeProtocolRequest(req, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
+    assert.equal(res.status, 400)
+    const j = await res.json()
+    assert.equal(j.error.code, "context_length_exceeded")
+    assert.equal(j.error.type, "invalid_request_error")
+    assert.equal(calls.find((c) => c.method === RPC_METHODS.PREWARM).request.developerInstructions, "Large dev prompt")
+    assert.equal(calls.find((c) => c.method === RPC_METHODS.ADD_USER_MESSAGE).request.developerInstructions, undefined)
+  }
+
+  // 3. Anthropic streaming & non-streaming emit invalid_request_error + "prompt is too long"
+  {
+    const { fetchImpl } = makeOverflowFetch()
+    const reqStream = parseAnthropicRequest({ model: "gpt-6.2-astra", messages: [{ role: "user", content: "big" }], stream: true })
+    const resStream = await executeProtocolRequest(reqStream, cred, { fetchImpl, sessionManager: new AeonChildSessionManager(), warmPool: false })
+    const sse = await resStream.text()
+    assert.match(sse, /"type":"invalid_request_error"/)
+    assert.match(sse, /prompt is too long/i)
+
+    const reqJson = parseAnthropicRequest({ model: "gpt-6.2-astra", messages: [{ role: "user", content: "big" }], stream: false })
+    const resJson = await executeProtocolRequest(reqJson, cred, { fetchImpl, sessionManager: new AeonChildSessionManager(), warmPool: false })
+    assert.equal(resJson.status, 400)
+    const j = await resJson.json()
+    assert.equal(j.error.type, "invalid_request_error")
+    assert.match(j.error.message, /prompt is too long/i)
+  }
+
+  // 4. Reused convThread that overflows before emitting output cleanly recovers on a fresh Prewarm
+  {
+    const { fetchImpl, calls } = makeOverflowFetch({ failThreadIds: new Set(["thread-bloated-conv"]), replyOnOk: "CLEAN_RECOVERY" })
+    const mgr = new AeonChildSessionManager()
+    const turn2 = parseChatRequest({
+      model: "gpt-6.2-astra",
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "user", content: "first" },
+        { role: "assistant", content: "reply1" },
+        { role: "user", content: "second" },
+      ],
+      stream: false,
+    })
+    assert.ok(turn2.conversationPrefixHash)
+    mgr.saveConversationThread(turn2.conversationPrefixHash, {
+      threadId: "thread-bloated-conv",
+      cred,
+      model: "gpt-6.2-astra",
+    })
+    const res = await executeProtocolRequest(turn2, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
+    assert.equal(res.status, 200)
+    const j = await res.json()
+    assert.equal(j.choices[0].message.content, "CLEAN_RECOVERY")
+    assert.equal(calls.filter((c) => c.method === RPC_METHODS.PREWARM).length, 1)
+  }
+})
+
+test("/responses/compact returns HTTP 404 unsupported_endpoint instead of misrouting to Chat", async () => {
+  const jwt = makeFakeJwt({
+    exp: Math.floor(Date.now() / 1000) + 3600,
+    "https://api.openai.com/auth": { chatgpt_account_id: "acct-compact", chatgpt_user_id: "user-compact" },
+  })
+  const hooks = await CodexAeonPlugin({ magpie: { option: () => false } }, { localProxy: false })
+  const loaded = await hooks.auth.loader(async () => ({ type: "api", key: jwt }))
+  const res = await loaded.fetch("https://codex-cloud-backend.chatgpt.com/v1/responses/compact", {
+    method: "POST",
+    body: JSON.stringify({ model: "gpt-6.2-astra", input: [{ role: "user", content: "hi" }] }),
+  })
+  assert.equal(res.status, 404)
+  const j = await res.json()
+  assert.equal(j.error.code, "unsupported_endpoint")
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-aeon-compact-"))
+  const gw = createDotGateway({ port: 0, statePath: path.join(tmpDir, "state.json"), fetchImpl: makeMockAsbFetch().fetchImpl })
+  gw.store.update({ upstreamAuth: { accessToken: jwt, accountId: "acct-compact", source: "manual" } })
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r))
+  try {
+    const port = gw.server.address().port
+    const srvRes = await fetch(`http://127.0.0.1:${port}/v1/responses/compact`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${gw.store.activeCallerKey()}` },
+      body: JSON.stringify({ model: "gpt-6.2-astra", input: "hi" }),
+    })
+    assert.equal(srvRes.status, 404)
+    const sj = await srvRes.json()
+    assert.equal(sj.error.code, "unsupported_endpoint")
+  } finally {
+    gw.server.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
 })

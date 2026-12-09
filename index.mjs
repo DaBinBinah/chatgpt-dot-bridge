@@ -221,6 +221,8 @@ async function importLocalCodexSignIn({ signal } = {}) {
           accountId: local.accountId,
           email: local.email,
           plan: local.plan,
+          userId: local.userId,
+          isFedramp: Boolean(local.isFedramp),
           idToken: local.idToken,
           source: "codex-cli",
           authPath,
@@ -257,6 +259,8 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             accountId: cred.accountId || md.accountId || "",
             email: cred.email || md.email || "",
             plan: cred.plan || md.plan || "",
+            userId: cred.userId || md.userId || "",
+            isFedramp: Boolean(cred.isFedramp || md.isFedramp),
             idToken: cred.idToken || md.idToken || "",
           },
         },
@@ -397,6 +401,8 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
                 accountId: parsed.accountId,
                 email: parsed.email,
                 plan: parsed.plan,
+                userId: parsed.userId,
+                isFedramp: Boolean(parsed.isFedramp),
                 idToken: parsed.idToken,
                 source: "import",
               },
@@ -489,6 +495,19 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             if (method === "GET" && /\/models\/?$/i.test(pathname)) {
               const live = await listLiveModels(liveCred, { signal }).catch(() => [])
               return Response.json(buildModelsListResponse(live.length ? live : DEFAULT_MODELS))
+            }
+
+            if (/\/responses\/compact\/?$/i.test(pathname)) {
+              return Response.json(
+                {
+                  error: {
+                    message: "Server-side /responses/compact is not supported by ChatGPT Dot; fall back to local history compaction.",
+                    type: "invalid_request_error",
+                    code: "unsupported_endpoint",
+                  },
+                },
+                { status: 404 },
+              )
             }
 
             let bodyText = ""
