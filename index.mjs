@@ -1,6 +1,7 @@
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import {
+  DEFAULT_IMAGE_MODELS,
   DEFAULT_LOCAL_PORT,
   DEFAULT_MODELS,
   ICON_DATA_URI,
@@ -10,8 +11,10 @@ import {
   NPM_RESPONSES,
   PROVIDER_ID,
   PROVIDER_NAME,
+  isImageGenerationModel,
   normalizeEffort,
   normalizeServiceTier,
+  toMagpieServiceTiers,
 } from "./lib/constants.mjs"
 import {
   defaultCodexAuthPath,
@@ -28,9 +31,11 @@ import {
 import {
   buildModelsListResponse,
   buildProtocolErrorResponse,
+  executeImageGenerationRequest,
   executeProtocolRequest,
   parseAnthropicRequest,
   parseChatRequest,
+  parseImageRequestPayload,
   parseResponsesRequest,
 } from "./lib/translator.mjs"
 
@@ -45,7 +50,14 @@ let localServiceRef = null
 function ensureLocalService(port) {
   if (!localServerPromise) {
     localServerPromise = import(pathToFileURL(path.join(HERE, "server.mjs")).href)
-      .then((m) => m.startServer({ port, silentOnBusy: true }))
+      .then((m) =>
+        m.startServer({
+          port,
+          silentOnBusy: true,
+          retryOnBusy: true,
+          releaseOnStdinEnd: Boolean(process.versions?.bun || process.env.MAGPIE_PLUGIN_HOST),
+        }),
+      )
       .then((svc) => {
         localServiceRef = svc
         return svc
@@ -55,8 +67,16 @@ function ensureLocalService(port) {
         console.error("[codex-aeon] failed to start local gateway:", err?.message || err)
         return null
       })
+  } else if (localServiceRef && !localServiceRef.listening) {
+    localServiceRef.ensureListening?.()
   }
   return localServerPromise
+}
+
+function nudgeLocalService() {
+  if (localServiceRef && !localServiceRef.listening) {
+    localServiceRef.ensureListening?.()
+  }
 }
 
 async function stopLocalService() {
@@ -122,8 +142,47 @@ function readHeaderValue(init, input, name) {
   return undefined
 }
 
+function mergeWithImageModels(models) {
+  const out = [...(Array.isArray(models) ? models : [])]
+  const seen = new Set(out.map((m) => String(m?.id || "").toLowerCase()))
+  for (const im of DEFAULT_IMAGE_MODELS) {
+    if (!seen.has(im.id.toLowerCase())) {
+      out.push(im)
+    }
+  }
+  return out
+}
+
 function toConfigModel(m, { maxContextWindow = true } = {}) {
+  if (m.imageOutput || isImageGenerationModel(m.id)) {
+    return {
+      id: m.id,
+      name: m.name,
+      reasoning: false,
+      attachment: true,
+      tool_call: false,
+      temperature: false,
+      fast: false,
+      serviceTiers: [],
+      limit: {
+        context: maxContextWindow ? (m.maxContext || MAX_MODEL_CONTEXT_WINDOW) : (m.context || 272000),
+        output: m.output || 128000,
+      },
+      modalities: {
+        input: ["text", "image"],
+        output: ["image"],
+      },
+      variants: {},
+      provider: {
+        npm: NPM_CHAT,
+        api: VIRTUAL_BASE_URL,
+      },
+      also: [NPM_RESPONSES, NPM_ANTHROPIC],
+    }
+  }
   const variants = Object.fromEntries((m.efforts || ["low", "medium", "high", "xhigh", "max"]).map((e) => [e, {}]))
+  const serviceTiers = toMagpieServiceTiers(m.serviceTiers)
+  const fast = serviceTiers.includes("priority")
   return {
     id: m.id,
     name: m.name,
@@ -131,6 +190,8 @@ function toConfigModel(m, { maxContextWindow = true } = {}) {
     attachment: m.image !== false,
     tool_call: true,
     temperature: false,
+    fast,
+    serviceTiers,
     limit: {
       context: maxContextWindow ? (m.maxContext || MAX_MODEL_CONTEXT_WINDOW) : (m.context || 272000),
       output: m.output || 128000,
@@ -149,7 +210,42 @@ function toConfigModel(m, { maxContextWindow = true } = {}) {
 }
 
 function toRuntimeModel(m, { maxContextWindow = true } = {}) {
+  if (m.imageOutput || isImageGenerationModel(m.id)) {
+    return {
+      id: m.id,
+      providerID: PROVIDER_ID,
+      name: m.name,
+      api: {
+        id: m.id,
+        url: VIRTUAL_BASE_URL,
+        npm: NPM_CHAT,
+      },
+      status: "active",
+      headers: {},
+      options: {},
+      cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+      fast: false,
+      serviceTiers: [],
+      limit: {
+        context: maxContextWindow ? (m.maxContext || MAX_MODEL_CONTEXT_WINDOW) : (m.context || 272000),
+        output: m.output || 128000,
+      },
+      capabilities: {
+        temperature: false,
+        reasoning: false,
+        attachment: true,
+        toolcall: false,
+        input: { text: true, image: true, audio: false, video: false, pdf: false },
+        output: { text: false, image: true, audio: false, video: false, pdf: false },
+        interleaved: false,
+      },
+      variants: {},
+      also: [NPM_RESPONSES, NPM_ANTHROPIC],
+    }
+  }
   const variants = Object.fromEntries((m.efforts || ["low", "medium", "high", "xhigh", "max"]).map((e) => [e, {}]))
+  const serviceTiers = toMagpieServiceTiers(m.serviceTiers)
+  const fast = serviceTiers.includes("priority")
   return {
     id: m.id,
     providerID: PROVIDER_ID,
@@ -163,6 +259,8 @@ function toRuntimeModel(m, { maxContextWindow = true } = {}) {
     headers: {},
     options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+    fast,
+    serviceTiers,
     limit: {
       context: maxContextWindow ? (m.maxContext || MAX_MODEL_CONTEXT_WINDOW) : (m.context || 272000),
       output: m.output || 128000,
@@ -492,6 +590,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
       },
 
       async loader(getAuth) {
+        nudgeLocalService()
         const stored = await getAuth()
         const cred = await resolveUpstreamCredential(stored)
         if (!cred) return {}
@@ -528,7 +627,9 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             const isResponses = method === "POST" && /\/responses\/?$/i.test(pathname)
             const isMessages = method === "POST" && /\/messages\/?$/i.test(pathname)
             const isChat = method === "POST" && /\/chat\/completions\/?$/i.test(pathname)
-            if (!isModels && !isResponses && !isMessages && !isChat) {
+            const isImageGen = method === "POST" && /\/images\/generations\/?$/i.test(pathname)
+            const isImageEdit = method === "POST" && /\/images\/edits\/?$/i.test(pathname)
+            if (!isModels && !isResponses && !isMessages && !isChat && !isImageGen && !isImageEdit) {
               return Response.json(
                 {
                   error: {
@@ -557,7 +658,70 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
 
             if (isModels) {
               const live = await listLiveModels(liveCred, { signal }).catch(() => [])
-              return Response.json(buildModelsListResponse(live.length ? live : DEFAULT_MODELS, { maxContextWindow: maxCtxEnabled }))
+              return Response.json(
+                buildModelsListResponse(mergeWithImageModels(live.length ? live : DEFAULT_MODELS), {
+                  maxContextWindow: maxCtxEnabled,
+                }),
+              )
+            }
+
+            if (isImageGen || isImageEdit) {
+              const contentType = readHeaderValue(init, input, "content-type") || ""
+              let formData = null
+              let rawBody = null
+              if (typeof FormData !== "undefined" && init.body instanceof FormData) {
+                formData = init.body
+              } else if (typeof init.body === "string") {
+                rawBody = init.body
+              } else if (init.body instanceof Uint8Array || Buffer.isBuffer(init.body)) {
+                rawBody = Buffer.from(init.body)
+              } else if (init.body instanceof ArrayBuffer) {
+                rawBody = Buffer.from(init.body)
+              } else if (init.body && typeof init.body.arrayBuffer === "function") {
+                rawBody = Buffer.from(await init.body.arrayBuffer())
+              } else if (init.body && typeof init.body.getReader === "function") {
+                rawBody = Buffer.from(await new Response(init.body).arrayBuffer())
+              } else if (input instanceof Request) {
+                if (contentType.toLowerCase().includes("multipart/form-data")) {
+                  formData = await input.formData()
+                } else {
+                  rawBody = Buffer.from(await input.arrayBuffer())
+                }
+              }
+
+              let imgReq
+              try {
+                imgReq = await parseImageRequestPayload({
+                  contentType,
+                  rawBody,
+                  formData,
+                  isEdit: isImageEdit,
+                })
+              } catch (err) {
+                return buildProtocolErrorResponse("chat", err)
+              }
+
+              const storeDefaultTier = normalizeServiceTier(localServiceRef?.store?.get?.()?.defaultServiceTier, null)
+              const optionDefaultTier = getBoolOption(magpie, "ultrafast_mode", false)
+                ? "ultrafast"
+                : getBoolOption(magpie, "fast_mode", false)
+                  ? "fast"
+                  : null
+              const headerTier = normalizeServiceTier(readHeaderValue(init, input, "x-codex-service-tier"), null)
+              const backendModel = readHeaderValue(init, input, "x-codex-image-backend") || ""
+              const imageRoute = readHeaderValue(init, input, "x-codex-image-route") || "auto"
+
+              try {
+                return await executeImageGenerationRequest(imgReq, liveCred, {
+                  signal,
+                  serviceTier: headerTier ?? optionDefaultTier ?? storeDefaultTier,
+                  backendModel,
+                  imageRoute,
+                })
+              } catch (err) {
+                if (signal?.aborted) throw err
+                return buildProtocolErrorResponse("chat", err)
+              }
             }
 
             let bodyText = ""
@@ -585,7 +749,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             const defaults = {
               defaultEffort,
               headerEffort: readHeaderValue(init, input, "x-codex-reasoning-effort"),
-              defaultServiceTier: storeDefaultTier || optionDefaultTier,
+              defaultServiceTier: optionDefaultTier || storeDefaultTier,
               headerServiceTier: readHeaderValue(init, input, "x-codex-service-tier"),
               modelContextWindow: maxCtxEnabled ? MAX_MODEL_CONTEXT_WINDOW : null,
               headerContextWindow: readHeaderValue(init, input, "x-codex-context-window"),
@@ -606,6 +770,7 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
               executeProtocolRequest(parsed, activeCred, {
                 warmPool,
                 signal,
+                imageRoute: readHeaderValue(init, input, "x-codex-image-route") || "auto",
                 onComplete({ model, usage }) {
                   if (usage && typeof magpie?.usage === "function") {
                     try {
@@ -648,11 +813,14 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
     },
 
     async config(config) {
+      nudgeLocalService()
       config.provider ??= {}
       const was = config.provider[PROVIDER_ID] ?? {}
       const storeMaxCtx = localServiceRef?.store?.get?.()?.maxContextWindow
       const maxCtxEnabled = storeMaxCtx !== false
-      const defaultMap = Object.fromEntries(DEFAULT_MODELS.map((m) => [m.id, toConfigModel(m, { maxContextWindow: maxCtxEnabled })]))
+      const defaultMap = Object.fromEntries(
+        mergeWithImageModels(DEFAULT_MODELS).map((m) => [m.id, toConfigModel(m, { maxContextWindow: maxCtxEnabled })]),
+      )
       config.provider[PROVIDER_ID] = {
         name: PROVIDER_NAME,
         npm: NPM_RESPONSES,
@@ -665,24 +833,43 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
     provider: {
       id: PROVIDER_ID,
       async models(provider, { auth, signal } = {}) {
+        nudgeLocalService()
         const cred = await resolveUpstreamCredential(auth, { signal }).catch(() => null)
-        if (!cred) return provider.models
+        if (!cred) {
+          if (!provider?.models || typeof provider.models !== "object") return provider?.models
+          return Object.fromEntries(
+            Object.entries(provider.models).map(([id, m]) => {
+              if (!m || typeof m !== "object") return [id, m]
+              const isImg = Boolean(m.imageOutput || m.capabilities?.output?.image || isImageGenerationModel(m.id || id))
+              if (isImg) return [id, { ...m, fast: false, serviceTiers: [] }]
+              const serviceTiers = toMagpieServiceTiers(m.serviceTiers)
+              const fast = typeof m.fast === "boolean" ? m.fast : serviceTiers.includes("priority")
+              return [id, { ...m, fast, serviceTiers }]
+            }),
+          )
+        }
         await persistRefreshedAuth(auth, cred)
         const storeMaxCtx = localServiceRef?.store?.get?.()?.maxContextWindow
         const maxCtxEnabled = storeMaxCtx === false ? false : getBoolOption(magpie, "max_context_window", true)
         try {
           const live = await listLiveModels(cred, { signal })
           if (live.length > 0) {
-            return Object.fromEntries(live.map((m) => [m.id, toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })]))
+            return Object.fromEntries(
+              mergeWithImageModels(live).map((m) => [m.id, toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })]),
+            )
           }
         } catch (err) {
-          const fallback = Object.fromEntries(DEFAULT_MODELS.map((m) => [m.id, toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })]))
+          const fallback = Object.fromEntries(
+            mergeWithImageModels(DEFAULT_MODELS).map((m) => [m.id, toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })]),
+          )
           fallback[FELL_BACK] = true
           fallback[FELL_BACK_WHY] = err?.message || String(err)
           if (err?.signIn === "expired") throw err
           return fallback
         }
-        const fallback = Object.fromEntries(DEFAULT_MODELS.map((m) => [m.id, toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })]))
+        const fallback = Object.fromEntries(
+          mergeWithImageModels(DEFAULT_MODELS).map((m) => [m.id, toRuntimeModel(m, { maxContextWindow: maxCtxEnabled })]),
+        )
         fallback[FELL_BACK] = true
         return fallback
       },

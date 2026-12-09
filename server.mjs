@@ -4,13 +4,16 @@ import path from "node:path"
 import crypto from "node:crypto"
 import { fileURLToPath } from "node:url"
 import {
+  DEFAULT_IMAGE_MODELS,
   DEFAULT_LOCAL_HOST,
   DEFAULT_LOCAL_PORT,
   DEFAULT_MODELS,
   MAX_MODEL_CONTEXT_WINDOW,
   PROVIDER_ID,
+  isImageGenerationModel,
   normalizeEffort,
   normalizeServiceTier,
+  resolveImageBackendModel,
   stripProviderPrefix,
 } from "./lib/constants.mjs"
 import { StateStore, maskSecret } from "./lib/store.mjs"
@@ -29,16 +32,18 @@ import {
 import {
   buildModelsListResponse,
   classifyProtocolError,
+  executeImageGenerationRequest,
   executeProtocolRequest,
   parseAnthropicRequest,
   parseChatRequest,
+  parseImageRequestPayload,
   parseResponsesRequest,
 } from "./lib/translator.mjs"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const UI_HTML_PATH = path.join(HERE, "ui", "index.html")
 
-function readReqBody(req, maxBytes = 10 * 1024 * 1024) {
+function readReqBodyBuffer(req, maxBytes = 64 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = []
     let total = 0
@@ -57,13 +62,18 @@ function readReqBody(req, maxBytes = 10 * 1024 * 1024) {
       }
       chunks.push(chunk)
     })
-    req.on("end", () => done(resolve, Buffer.concat(chunks).toString("utf8")))
+    req.on("end", () => done(resolve, Buffer.concat(chunks)))
     req.on("error", (err) => done(reject, err))
     req.on("aborted", () => done(reject, new Error("Request aborted by client")))
     req.on("close", () => {
       if (!req.complete) done(reject, new Error("Request closed before body completed"))
     })
   })
+}
+
+async function readReqBody(req, maxBytes = 10 * 1024 * 1024) {
+  const buf = await readReqBodyBuffer(req, maxBytes)
+  return buf.toString("utf8")
 }
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"])
@@ -103,7 +113,7 @@ function corsHeaders(req, extra = {}) {
   if (allow) {
     headers["Access-Control-Allow-Origin"] = allow
     headers["Access-Control-Allow-Headers"] =
-      "Authorization, Content-Type, X-Api-Key, X-UI-Token, X-Codex-Service-Tier, X-Codex-Context-Window, X-Codex-Reasoning-Effort, Anthropic-Version"
+      "Authorization, Content-Type, X-Api-Key, X-UI-Token, X-Codex-Service-Tier, X-Codex-Context-Window, X-Codex-Reasoning-Effort, X-Codex-Image-Backend, X-Codex-Image-Route, Anthropic-Version"
     headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
   }
   return headers
@@ -275,7 +285,7 @@ export function createDotGateway({
     if (!allowedHosts.has(`127.0.0.1:${livePort}`)) setBoundPort(livePort)
     req._dotOwnOrigins = allowedOrigins
     res._dotReq = req
-    req._dotPublic = pathname === "/health"
+    req._dotPublic = pathname === "/health" || pathname === "/health.svg"
     req._dotUiApi = pathname.startsWith("/api/ui/")
 
     // DNS rebinding: a rebound page shares our origin, so the Host header must be ours too.
@@ -307,6 +317,7 @@ export function createDotGateway({
         return sendJSON(res, 200, {
           ok: true,
           provider: PROVIDER_ID,
+          pid: process.pid,
           enabled: store.get().enabled,
           defaultEffort: normalizeEffort(store.get().defaultEffort, "max"),
           defaultServiceTier: store.get().defaultServiceTier || "default",
@@ -314,6 +325,17 @@ export function createDotGateway({
           port,
           upstream: { connected: up.connected, source: up.source },
         }, req)
+      }
+
+      // Lightweight CSP-friendly readiness probe for Magpie plugin page (_magpie/service/health.svg)
+      if (method === "GET" && pathname === "/health.svg") {
+        res.writeHead(200, corsHeaders(req, {
+          "Content-Type": "image/svg+xml; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Content-Type-Options": "nosniff",
+        }))
+        res.end('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>')
+        return
       }
 
       // --- UI HTML ---
@@ -480,6 +502,8 @@ export function createDotGateway({
           const model = stripProviderPrefix(
             body.model || s.models.find((m) => m.selected)?.id || "gpt-6.2-sol",
           )
+          const isImageModel = isImageGenerationModel(model)
+          const probeModel = isImageModel ? resolveImageBackendModel(model) : model
           const effort = normalizeEffort(body.effort, "low")
           const defaultTier = normalizeServiceTier(s.defaultServiceTier, null)
           const rawTier = body.serviceTier !== undefined ? body.serviceTier : body.service_tier
@@ -490,12 +514,12 @@ export function createDotGateway({
           let firstTextAt = null
           let lastTextAt = null
           let text = ""
-          let effectiveModel = model
+          let effectiveModel = probeModel
           let threadId = ""
           let usage = null
           try {
             for await (const ev of executeAeonChildStream(cred, {
-              model,
+              model: probeModel,
               effort,
               serviceTier: requestedServiceTier,
               modelContextWindow: s.maxContextWindow !== false ? MAX_MODEL_CONTEXT_WINDOW : null,
@@ -546,9 +570,10 @@ export function createDotGateway({
             })
             return sendJSON(res, 200, {
               ok: true,
-              recommendedProtocol: "responses",
-              supportedProtocols: ["responses", "chat", "anthropic"],
-              model: effectiveModel,
+              recommendedProtocol: isImageModel ? "images" : "responses",
+              supportedProtocols: isImageModel ? ["images"] : ["responses", "chat", "anthropic"],
+              model: isImageModel ? model : effectiveModel,
+              ...(isImageModel ? { backendModel: effectiveModel } : {}),
               effort,
               requestedServiceTier: requestedServiceTier || "default",
               appliedServiceTier: appliedServiceTier || "default",
@@ -581,6 +606,7 @@ export function createDotGateway({
 
           const s = store.get()
           const model = stripProviderPrefix(body.model || "gpt-6.2-astra")
+          const streamModel = isImageGenerationModel(model) ? resolveImageBackendModel(model) : model
           const effort = normalizeEffort(body.effort, s.defaultEffort || "max")
           const defaultTier = normalizeServiceTier(s.defaultServiceTier, null)
           const rawTier = body.serviceTier !== undefined ? body.serviceTier : body.service_tier
@@ -605,11 +631,11 @@ export function createDotGateway({
           let text = ""
           let reasoning = ""
           let usage = null
-          let effectiveModel = model
+          let effectiveModel = streamModel
 
           try {
             for await (const ev of executeAeonChildStream(cred, {
-              model,
+              model: streamModel,
               effort,
               serviceTier: requestedServiceTier,
               modelContextWindow: s.maxContextWindow !== false ? MAX_MODEL_CONTEXT_WINDOW : null,
@@ -717,7 +743,7 @@ export function createDotGateway({
         if (live.length) store.syncModels(live)
         const s = store.get()
         const selected = s.models.filter((m) => m.selected)
-        const list = selected.length ? selected : s.models.length ? s.models : DEFAULT_MODELS
+        const list = selected.length ? selected : s.models.length ? s.models : [...DEFAULT_MODELS, ...DEFAULT_IMAGE_MODELS]
         return sendJSON(res, 200, buildModelsListResponse(list, { maxContextWindow: s.maxContextWindow !== false }))
       }
 
@@ -729,6 +755,52 @@ export function createDotGateway({
             code: "unsupported_endpoint",
           },
         }, req)
+      }
+
+      if (
+        method === "POST" &&
+        (pathname === "/v1/images/generations" ||
+          pathname === "/images/generations" ||
+          pathname === "/v1/images/edits" ||
+          pathname === "/images/edits")
+      ) {
+        const isEdit = pathname.endsWith("/images/edits")
+        const rawBuf = await readReqBodyBuffer(req, 64 * 1024 * 1024)
+        const contentType = String(req.headers["content-type"] || "")
+        let imgReq
+        try {
+          imgReq = await parseImageRequestPayload({ contentType, rawBody: rawBuf, isEdit })
+        } catch (err) {
+          const info = classifyProtocolError("chat", err)
+          return sendJSON(res, info.httpStatus, {
+            error: {
+              message: info.message,
+              type: info.type,
+              code: info.code,
+              ...(info.param ? { param: info.param } : {}),
+            },
+          })
+        }
+        const s = store.get()
+        const serviceTier = normalizeServiceTier(
+          req.headers["x-codex-service-tier"],
+          normalizeServiceTier(s.defaultServiceTier, null),
+        )
+        const backendModel = String(req.headers["x-codex-image-backend"] || "").trim()
+        const imageRoute = String(req.headers["x-codex-image-route"] || "auto").trim()
+        const webRes = await executeImageGenerationRequest(imgReq, cred, {
+          sessionManager,
+          fetchImpl,
+          signal: reqCtl.signal,
+          serviceTier,
+          backendModel,
+          imageRoute,
+          onComplete({ model, usage }) {
+            if (usage) store.recordUsage(model, usage)
+          },
+        })
+        await pipeWebResponse(webRes, res, req)
+        return
       }
 
       if (
@@ -769,6 +841,7 @@ export function createDotGateway({
           sessionManager,
           fetchImpl,
           signal: reqCtl.signal,
+          imageRoute: String(req.headers["x-codex-image-route"] || "auto").trim(),
           onComplete({ model, usage }) {
             if (usage) store.recordUsage(model, usage)
           },
@@ -820,10 +893,19 @@ export async function startServer({
   host = process.env.CODEX_AEON_HOST || DEFAULT_LOCAL_HOST,
   statePath,
   silentOnBusy = false,
-  busyRetries = 12,
-  busyRetryDelayMs = 250,
+  retryOnBusy = true,
+  retryInitialAttempts = 5,
+  retryInitialDelayMs = 200,
+  retryPollMs = 1500,
+  busyRetries,
+  busyRetryDelayMs,
+  releaseOnStdinEnd = false,
 } = {}) {
   const actualPort = Number.isInteger(port) && port >= 0 && port < 65536 ? port : DEFAULT_LOCAL_PORT
+  const initAttempts =
+    busyRetries !== undefined ? Math.max(1, Number(busyRetries) + 1) : Math.max(1, Number(retryInitialAttempts) || 5)
+  const initDelayMs =
+    busyRetryDelayMs !== undefined ? Math.max(20, Number(busyRetryDelayMs) || 200) : Math.max(20, Number(retryInitialDelayMs) || 200)
 
   const tryBindFresh = () =>
     new Promise((resolve, reject) => {
@@ -846,15 +928,17 @@ export async function startServer({
 
   let gw = null
   let reused = false
-  const attempts = silentOnBusy ? Math.max(1, busyRetries + 1) : 1
+  let listening = false
+  const attempts = silentOnBusy && retryOnBusy ? initAttempts : 1
   for (let i = 0; i < attempts; i++) {
     try {
       gw = await tryBindFresh()
+      listening = true
       break
     } catch (err) {
       if (err?.code === "EADDRINUSE" && silentOnBusy) {
         if (i + 1 < attempts) {
-          await new Promise((r) => setTimeout(r, busyRetryDelayMs))
+          await new Promise((r) => setTimeout(r, initDelayMs))
           continue
         }
         reused = true
@@ -865,62 +949,88 @@ export async function startServer({
     }
   }
 
-  const handle = { ...gw, port: gw.server.address()?.port ?? actualPort }
   let stopped = false
   let reclaimTimer = null
+  let claiming = false
+
+  const clearReclaimTimer = () => {
+    if (reclaimTimer) {
+      clearInterval(reclaimTimer)
+      reclaimTimer = null
+    }
+  }
+
+  const handle = {
+    ...gw,
+    port: gw.server.address()?.port ?? actualPort,
+    get listening() {
+      return listening && Boolean(handle.server?.listening)
+    },
+    get reused() {
+      return !this.listening
+    },
+  }
+
+  const attemptReclaim = async () => {
+    if (stopped || handle.listening || actualPort <= 0) return handle.listening
+    if (claiming) return false
+    claiming = true
+    try {
+      const bound = await tryBindFresh()
+      if (stopped) {
+        bound.server.close()
+        clearReclaimTimer()
+        return false
+      }
+      handle.server = bound.server
+      handle.store = bound.store
+      handle.uiToken = bound.uiToken
+      handle.port = bound.server.address()?.port ?? actualPort
+      listening = true
+      reused = false
+      clearReclaimTimer()
+      return true
+    } catch (err) {
+      if (err?.code !== "EADDRINUSE") clearReclaimTimer()
+      return false
+    } finally {
+      claiming = false
+    }
+  }
+
+  const scheduleReclaim = () => {
+    if (!retryOnBusy || stopped || handle.listening || reclaimTimer || actualPort <= 0) return
+    reclaimTimer = setInterval(() => {
+      attemptReclaim().catch(() => {})
+    }, Math.max(100, Number(retryPollMs) || 1500))
+    reclaimTimer.unref?.()
+  }
+
+  handle.ensureListening = () => {
+    if (stopped || handle.listening) return Promise.resolve(handle.listening)
+    scheduleReclaim()
+    return attemptReclaim().catch(() => false)
+  }
+
   handle.stop = () => {
     stopped = true
-    if (reclaimTimer) clearInterval(reclaimTimer)
+    listening = false
+    clearReclaimTimer()
     try {
       handle.server?.closeAllConnections?.()
       handle.server?.close?.()
     } catch {}
   }
 
-  // Inside Magpie's plugin host (silentOnBusy), close the local HTTP server when the host's
-  // stdin pipe ends on reload so the replacement host can reclaim the port immediately.
-  if (silentOnBusy && process.stdin && typeof process.stdin.once === "function") {
-    const closeOnExit = () => {
-      try {
-        handle.server?.closeAllConnections?.()
-        handle.server?.close?.()
-      } catch {}
-    }
-    process.stdin.once("end", closeOnExit)
-    process.stdin.once("close", closeOnExit)
+  // Inside Magpie's plugin host (silentOnBusy or releaseOnStdinEnd), close the local HTTP server
+  // when the host's stdin pipe ends on reload so the replacement host can reclaim the port immediately.
+  if ((silentOnBusy || releaseOnStdinEnd) && process.stdin && !process.stdin.isTTY && !process.stdin.readableEnded && typeof process.stdin.once === "function") {
+    process.stdin.once("end", handle.stop)
+    process.stdin.once("close", handle.stop)
   }
 
-  // If another short-lived plugin host still held the port during reload, keep watching until
-  // it exits and immediately reclaim the port with a fresh http.Server instance.
-  if (reused && silentOnBusy && actualPort > 0) {
-    let claiming = false
-    const timer = setInterval(async () => {
-      if (stopped || handle.server?.listening) {
-        clearInterval(timer)
-        return
-      }
-      if (claiming) return
-      claiming = true
-      try {
-        const bound = await tryBindFresh()
-        if (stopped) {
-          bound.server.close()
-          clearInterval(timer)
-          return
-        }
-        handle.server = bound.server
-        handle.store = bound.store
-        handle.uiToken = bound.uiToken
-        handle.port = bound.server.address()?.port ?? actualPort
-        clearInterval(timer)
-      } catch (err) {
-        if (err?.code !== "EADDRINUSE") clearInterval(timer)
-      } finally {
-        claiming = false
-      }
-    }, 2000)
-    reclaimTimer = timer
-    timer.unref?.()
+  if (reused && silentOnBusy && retryOnBusy && actualPort > 0) {
+    scheduleReclaim()
   }
 
   return handle

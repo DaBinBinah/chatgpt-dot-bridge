@@ -4,7 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import fs from "node:fs"
 import http from "node:http"
-import { DEFAULT_MODELS, MAX_MODEL_CONTEXT_WINDOW, normalizeEffort, clampEffortForModel, mapThinkingBudgetToEffort, normalizeModelContextWindow, normalizeServiceTier, stripProviderPrefix, RPC_METHODS } from "../lib/constants.mjs"
+import { DEFAULT_MODELS, DEFAULT_IMAGE_MODELS, MAX_MODEL_CONTEXT_WINDOW, CHATGPT_CODEX_IMAGES_GEN_URL, CHATGPT_CODEX_IMAGES_EDIT_URL, isImageGenerationModel, toMagpieServiceTiers, normalizeEffort, clampEffortForModel, mapThinkingBudgetToEffort, normalizeModelContextWindow, normalizeServiceTier, stripProviderPrefix, RPC_METHODS } from "../lib/constants.mjs"
 import { decodeJwtPayload, extractTokenMeta, parseCodexAuthText, readLocalCodexAuth, resolveUpstreamCredential, sanitizeUpstreamAccountId } from "../lib/auth.mjs"
 import { AeonChildSessionManager, buildAsbHeaders, credPrincipalKey, isContextWindowExceededError } from "../lib/aeon-client.mjs"
 import { buildModelsListResponse, parseResponsesRequest, parseChatRequest, parseAnthropicRequest, executeProtocolRequest, classifyProtocolError } from "../lib/translator.mjs"
@@ -984,8 +984,12 @@ test("CodexAeonPlugin exposes valid Magpie/OpenCode provider hooks", async () =>
   const cfg = {}
   await hooks.config(cfg)
   assert.equal(cfg.provider["codex-aeon"].npm, "@ai-sdk/openai")
-  assert.equal(Object.keys(cfg.provider["codex-aeon"].models).length, 8)
+  assert.equal(Object.keys(cfg.provider["codex-aeon"].models).length, 9)
   assert.equal(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].name, "ChatGPT Dot · GPT-6.2-Astra")
+  assert.equal(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].fast, true)
+  assert.deepEqual(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].serviceTiers, ["priority"])
+  assert.deepEqual(cfg.provider["codex-aeon"].models["gpt-image-2"].modalities.output, ["image"])
+  assert.equal(cfg.provider["codex-aeon"].models["gpt-image-2"].fast, false)
 })
 
 
@@ -1632,4 +1636,144 @@ test("Structured output invalid JSON schema returns HTTP 400 invalid_json_schema
   assert.equal(res.status, 400)
   const body = await res.json()
   assert.equal(body.error.code, "invalid_json_schema")
+})
+
+test("Native Codex image generation & editing: /v1/images/generations and /v1/images/edits via direct Codex backend", async () => {
+  assert.equal(isImageGenerationModel("gpt-image-2"), true)
+  assert.equal(isImageGenerationModel("codex-aeon/gpt-image-2-codex"), true)
+  assert.equal(isImageGenerationModel("gpt-6.2-astra"), false)
+
+  const png1x1B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+  const seenUrls = []
+  const fetchImpl = async (url, init = {}) => {
+    const u = String(url)
+    seenUrls.push(u)
+    if (u === CHATGPT_CODEX_IMAGES_GEN_URL || u === CHATGPT_CODEX_IMAGES_EDIT_URL) {
+      return Response.json({
+        created: Math.floor(Date.now() / 1000),
+        model: "gpt-image-2-codex",
+        data: [{ b64_json: png1x1B64, revised_prompt: "a crisp red dot" }],
+        usage: { input_tokens: 12, output_tokens: 100, total_tokens: 112 },
+      })
+    }
+    throw new Error(`Unexpected upstream URL: ${u}`)
+  }
+
+  const jwt = makeFakeJwt({ exp: Math.floor(Date.now() / 1000) + 3600, "https://api.openai.com/auth": { chatgpt_account_id: "acct-img" } })
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-aeon-img-"))
+  const gw = createDotGateway({ port: 0, statePath: path.join(tmpDir, "state.json"), fetchImpl })
+  gw.store.update({ upstreamAuth: { accessToken: jwt, accountId: "acct-img", source: "manual" } })
+  await new Promise((r) => gw.server.listen(0, "127.0.0.1", r))
+  try {
+    const port = gw.server.address().port
+    const key = gw.store.activeCallerKey()
+
+    const genRes = await fetch(`http://127.0.0.1:${port}/v1/images/generations`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ model: "gpt-image-2", prompt: "a red dot", size: "1024x1024" }),
+    })
+    assert.equal(genRes.status, 200)
+    const genJson = await genRes.json()
+    assert.equal(genJson.data?.[0]?.b64_json, png1x1B64)
+    assert.ok(seenUrls.includes(CHATGPT_CODEX_IMAGES_GEN_URL))
+
+    const editRes = await fetch(`http://127.0.0.1:${port}/v1/images/edits`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+      body: JSON.stringify({
+        model: "gpt-image-2",
+        prompt: "turn it blue",
+        image: `data:image/png;base64,${png1x1B64}`,
+      }),
+    })
+    assert.equal(editRes.status, 200)
+    const editJson = await editRes.json()
+    assert.equal(editJson.data?.[0]?.b64_json, png1x1B64)
+    assert.ok(seenUrls.includes(CHATGPT_CODEX_IMAGES_EDIT_URL))
+
+    const modelsRes = await fetch(`http://127.0.0.1:${port}/v1/models`, {
+      headers: { Authorization: `Bearer ${key}` },
+    })
+    assert.equal(modelsRes.status, 200)
+    const modelsJson = await modelsRes.json()
+    const imgModel = modelsJson.data.find((m) => m.id === "gpt-image-2")
+    assert.ok(imgModel)
+    assert.equal(imgModel.type, "image")
+    assert.deepEqual(imgModel.output_modalities, ["image"])
+  } finally {
+    gw.server.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test("Local gateway self-healing port takeover and CSP-safe /health.svg readiness probe", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-aeon-takeover-"))
+  const statePath = path.join(tmpDir, "state.json")
+  const first = await startServer({ port: 0, statePath, silentOnBusy: false })
+  const port = first.port
+  let second = null
+  try {
+    const svgRes = await fetch(`http://127.0.0.1:${port}/health.svg`, { headers: { Origin: "null" } })
+    assert.equal(svgRes.status, 200)
+    assert.ok((svgRes.headers.get("content-type") || "").includes("image/svg+xml"))
+    assert.equal(svgRes.headers.get("access-control-allow-origin"), "null")
+    assert.ok((await svgRes.text()).includes("<svg"))
+
+    second = await startServer({
+      port,
+      statePath,
+      silentOnBusy: true,
+      retryOnBusy: true,
+      retryInitialAttempts: 1,
+      retryInitialDelayMs: 20,
+      retryPollMs: 100,
+    })
+    assert.equal(second.listening, false)
+    assert.equal(second.reused, true)
+
+    first.stop()
+    await new Promise((r) => setTimeout(r, 80))
+    const claimed = await second.ensureListening()
+    assert.equal(claimed, true)
+    assert.equal(second.listening, true)
+    assert.equal(second.reused, false)
+
+    const healthRes = await fetch(`http://127.0.0.1:${port}/health`)
+    assert.equal(healthRes.status, 200)
+    const healthJson = await healthRes.json()
+    assert.equal(healthJson.ok, true)
+    assert.equal(typeof healthJson.pid, "number")
+  } finally {
+    first.stop()
+    second?.stop?.()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test("Fast mode end-to-end: toMagpieServiceTiers, Anthropic speed+auto resolution, and model catalog metadata", () => {
+  assert.deepEqual(toMagpieServiceTiers(["fast"]), ["priority"])
+  assert.deepEqual(toMagpieServiceTiers(["fast", "ultrafast"]), ["priority", "ultrafast"])
+  assert.deepEqual(toMagpieServiceTiers([]), [])
+
+  const anthFast = parseAnthropicRequest(
+    {
+      model: "gpt-6.2-astra",
+      service_tier: "default",
+      speed: "fast",
+      messages: [{ role: "user", content: "hi" }],
+    },
+    {},
+  )
+  assert.equal(anthFast.serviceTier, "fast")
+
+  const anthAuto = parseAnthropicRequest(
+    {
+      model: "gpt-6.2-astra",
+      service_tier: "auto",
+      messages: [{ role: "user", content: "hi" }],
+    },
+    { defaultServiceTier: "fast" },
+  )
+  assert.equal(anthAuto.serviceTier, "fast")
 })
