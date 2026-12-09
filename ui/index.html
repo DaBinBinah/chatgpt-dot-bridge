@@ -1454,10 +1454,12 @@
   // After a plugin reload the gateway process (and its UI token) is replaced:
   // retry while the new process takes over the port, then reload to pick up the new token.
   function reloadForFreshToken() {
-    const last = Number(sessionStorage.getItem("dotTokenReloadAt") || 0)
+    // Magpie's sandboxed frame has no storage access; fall back to the URL to avoid reload loops.
+    const u = new URL(location.href)
+    const last = Number(u.searchParams.get("reloadAt") || 0)
     if (Date.now() - last < 15000) return false
-    sessionStorage.setItem("dotTokenReloadAt", String(Date.now()))
-    location.reload()
+    u.searchParams.set("reloadAt", String(Date.now()))
+    location.replace(u.href)
     return true
   }
 

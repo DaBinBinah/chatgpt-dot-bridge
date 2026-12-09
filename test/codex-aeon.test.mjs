@@ -934,6 +934,18 @@ test("Local gateway rejects foreign Origin / Host (CSRF + DNS rebinding) and kee
     const hj = await health.json()
     assert.equal(hj.upstream.connected, true)
     assert.equal(JSON.stringify(hj).includes("mock@test"), false)
+
+    // Magpie's sandboxed console page sends Origin: null; it may use the UI API with the token only.
+    const sandboxPage = await fetch(`${base}/`, { headers: { Origin: "null" } })
+    assert.equal(sandboxPage.headers.get("access-control-allow-origin"), null)
+    const sandboxNoToken = await fetch(`${base}/api/ui/state`, { headers: { Origin: "null" } })
+    assert.equal(sandboxNoToken.status, 403)
+    const sandboxState = await fetch(`${base}/api/ui/state`, { headers: { Origin: "null", "X-UI-Token": gw.uiToken } })
+    assert.equal(sandboxState.status, 200)
+    assert.equal(sandboxState.headers.get("access-control-allow-origin"), "null")
+    const preflight = await fetch(`${base}/api/ui/state`, { method: "OPTIONS", headers: { Origin: "null" } })
+    assert.equal(preflight.status, 204)
+    assert.match(preflight.headers.get("access-control-allow-headers") || "", /X-UI-Token/)
   } finally {
     gw.server.close()
     fs.rmSync(tmpDir, { recursive: true, force: true })

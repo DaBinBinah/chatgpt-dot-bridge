@@ -50,7 +50,7 @@ npm start
 
 ## 安全
 
-- 本地网关只监听 `127.0.0.1`，校验 `Host`（防 DNS rebinding）与 `Origin`（拒绝任何外部网页跨站调用）；Magpie 沙箱面板（`Origin: null`）只能读取精简的 `/health`。
+- 本地网关只监听 `127.0.0.1`，校验 `Host`（防 DNS rebinding）与 `Origin`（拒绝任何外部网页跨站调用）；Magpie 沙箱页面（`Origin: null`）只能读取精简的 `/health`，以及携带页面令牌调用 `/api/ui/*`；控制台 HTML 不会向 `null` 来源暴露令牌。
 - 控制台 `/api/ui/*` 需要每次启动随机生成的 UI Token。
 - 若通过 `CODEX_AEON_HOST` 绑定到非回环地址，`/v1/*` 强制要求 `cae_...` 调用密钥。
 - 借用 `~/.codex/auth.json` / Magpie Codex 登录时只读取 access token，绝不使用其 refresh token 续期（避免把 Codex CLI / Desktop 的登录挤掉）。

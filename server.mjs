@@ -70,12 +70,18 @@ function ownHosts(port) {
 
 // Browsers attach Origin to cross-origin requests; any page the user visits could otherwise
 // spend the signed-in ChatGPT account or read the UI token through this loopback service.
-// Only this service's own origin is trusted; "null" (Magpie's sandboxed panel) may only read /health.
+// Only this service's own origin is trusted. "null" is what Magpie's sandboxed page/panel sends:
+// it may read /health, and call /api/ui/* (still gated by the UI token, which the HTML at "/"
+// never exposes to a "null" origin).
+function nullOriginAllowed(req) {
+  return !!(req?._dotPublic || req?._dotUiApi)
+}
+
 function corsOriginHeader(req) {
   const origin = req?.headers?.origin
   if (!origin) return undefined
   if (req?._dotOwnOrigins?.has(String(origin).toLowerCase())) return origin
-  if (origin === "null" && req?._dotPublic) return "null"
+  if (origin === "null" && nullOriginAllowed(req)) return "null"
   return undefined
 }
 
@@ -211,13 +217,14 @@ export function createDotGateway({
     req._dotOwnOrigins = allowedOrigins
     res._dotReq = req
     req._dotPublic = pathname === "/health"
+    req._dotUiApi = pathname.startsWith("/api/ui/")
 
     // DNS rebinding: a rebound page shares our origin, so the Host header must be ours too.
     if (loopbackOnly && !allowedHosts.has(String(req.headers.host || "").toLowerCase())) {
       return sendJSON(res, 403, { error: { message: "Forbidden host", type: "forbidden" } })
     }
     const origin = req.headers.origin
-    if (origin && !allowedOrigins.has(String(origin).toLowerCase()) && !(origin === "null" && req._dotPublic)) {
+    if (origin && !allowedOrigins.has(String(origin).toLowerCase()) && !(origin === "null" && nullOriginAllowed(req))) {
       return sendJSON(res, 403, { error: { message: "Forbidden origin", type: "forbidden" } })
     }
 
