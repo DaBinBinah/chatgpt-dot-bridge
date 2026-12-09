@@ -1451,16 +1451,42 @@
     label.textContent = text
   }
 
+  // After a plugin reload the gateway process (and its UI token) is replaced:
+  // retry while the new process takes over the port, then reload to pick up the new token.
+  function reloadForFreshToken() {
+    const last = Number(sessionStorage.getItem("dotTokenReloadAt") || 0)
+    if (Date.now() - last < 15000) return false
+    sessionStorage.setItem("dotTokenReloadAt", String(Date.now()))
+    location.reload()
+    return true
+  }
+
   async function api(path, opts = {}) {
-    const res = await fetch(path, {
-      ...opts,
-      headers: {
-        "Content-Type": "application/json",
-        "X-UI-Token": UI_TOKEN,
-        ...(opts.headers || {}),
-      },
-    })
+    let res
+    for (let attempt = 0; ; attempt++) {
+      try {
+        res = await fetch(path, {
+          ...opts,
+          headers: {
+            "Content-Type": "application/json",
+            "X-UI-Token": UI_TOKEN,
+            ...(opts.headers || {}),
+          },
+        })
+        break
+      } catch (err) {
+        if (attempt >= 4) {
+          if (reloadForFreshToken()) await new Promise(() => {})
+          throw new Error(`本地网关连接失败（${err.message}），请重新打开此页面`)
+        }
+        await new Promise((r) => setTimeout(r, 500 * (attempt + 1)))
+      }
+    }
     const data = await res.json().catch(() => ({}))
+    if (res.status === 403 && data.error === "Invalid UI token") {
+      if (reloadForFreshToken()) await new Promise(() => {})
+      throw new Error("页面令牌已过期，请重新打开此页面")
+    }
     if (!res.ok) {
       const err = new Error(data.error || `HTTP ${res.status}`)
       err.data = data
