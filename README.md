@@ -1,3 +1,5 @@
+<p align="center"><img src="page/icon.png" width="96" alt="ChatGPT Dot"></p>
+
 # chatgpt-dot-bridge (`ChatGPT Dot`)
 
 **GitHub：[DaBinBinah/chatgpt-dot-bridge](https://github.com/DaBinBinah/chatgpt-dot-bridge) · npm：[chatgpt-dot-bridge](https://www.npmjs.com/package/chatgpt-dot-bridge)**
