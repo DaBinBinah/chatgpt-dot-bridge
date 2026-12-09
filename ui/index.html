@@ -1173,9 +1173,10 @@
             <div class="seg" id="serviceTierSeg" role="group" aria-label="默认速度档位">
               <button type="button" data-tier="" class="active">标准</button>
               <button type="button" data-tier="fast">Fast</button>
+              <button type="button" data-tier="ultrafast">Ultra Fast</button>
               <button type="button" data-tier="flex">Flex</button>
             </div>
-            <div id="serviceTierHint" class="subtext">默认按标准档位调用；请求体传 service_tier（fast / priority / flex / default）或请求头 X-Codex-Service-Tier 可按次覆盖。</div>
+            <div id="serviceTierHint" class="subtext">默认按标准档位调用；请求体传 service_tier（fast / ultrafast / priority / flex / default）或请求头 X-Codex-Service-Tier 可按次覆盖。</div>
           </div>
         </div>
 
@@ -1488,12 +1489,14 @@
       btn.setAttribute("aria-pressed", String(on))
     }
     const hint = $("serviceTierHint")
-    if (tier === "fast") {
+    if (tier === "ultrafast") {
+      hint.textContent = "已启用默认 Ultra Fast（aeon_child 传 serviceTier=\"ultrafast\"，最高速度档；支持 gpt-6.2-sol / gpt-6.2-astra / gpt-6.1-sol / gpt-6-astra，不支持的模型由服务端自动回落；请求传 service_tier=\"default\" 可单次关闭）。"
+    } else if (tier === "fast") {
       hint.textContent = "已启用默认 Fast（aeon_child 传 serviceTier=\"fast\"，生成提速约 1.5x~2x，部分模型增加配额消耗；请求传 service_tier=\"default\" 可单次关闭）。"
     } else if (tier === "flex") {
       hint.textContent = "已启用默认 Flex（serviceTier=\"flex\"）；请求体传 service_tier 或请求头 X-Codex-Service-Tier 可按次覆盖。"
     } else {
-      hint.textContent = "默认按标准档位调用；请求体传 service_tier（fast / priority / flex / default）或请求头 X-Codex-Service-Tier 可按次覆盖。"
+      hint.textContent = "默认按标准档位调用；请求体传 service_tier（fast / ultrafast / priority / flex / default）或请求头 X-Codex-Service-Tier 可按次覆盖。"
     }
   }
 
@@ -1740,7 +1743,9 @@
       let badge = ""
       if (m.lastTest) {
         if (m.lastTest.ok) {
-          badge = `<span class="chip-lat ok">${(m.lastTest.latencyMs / 1000).toFixed(1)}s</span>`
+          const tpsTxt = m.lastTest.tokensPerSec ? `${m.lastTest.tokensPerSec} tok/s · ` : ""
+          badge = `<span class="chip-lat ok">${tpsTxt}${(m.lastTest.latencyMs / 1000).toFixed(1)}s</span>`
+          chip.title = `${m.id} · ${tpsTxt}首字 ${m.lastTest.ttftMs ?? m.lastTest.latencyMs}ms / 总耗时 ${m.lastTest.latencyMs}ms`
         } else {
           badge = `<span class="chip-lat err" title="${escapeHtml(m.lastTest.error || "failed")}">失败</span>`
         }
@@ -1815,9 +1820,10 @@
         r.requestedServiceTier && r.requestedServiceTier !== "default" && r.appliedServiceTier === "default"
           ? `${tierLabel(r.appliedServiceTier)}（已回退）`
           : tierLabel(r.appliedServiceTier)
+      const tpsNote = r.tokensPerSec ? ` · ${r.tokensPerSec} tok/s` : ""
       setBanner(
         "ok",
-        `已连通 · ${r.model} · ${tierNote} · 首字 ${r.ttftMs}ms / 总耗时 ${r.latencyMs}ms`,
+        `已连通 · ${r.model} · ${tierNote}${tpsNote} · 首字 ${r.ttftMs}ms / 总耗时 ${r.latencyMs}ms`,
       )
     } catch (err) {
       if (err?.data?.state) {
@@ -1961,6 +1967,7 @@
     batchRunning = true
     $("batchTestBtn").disabled = true
     let okCount = 0
+    const tpsList = []
     try {
       for (let i = 0; i < selected.length; i++) {
         const m = selected[i]
@@ -1976,14 +1983,19 @@
           })
           appState = r.state
           okCount++
+          if (typeof r.tokensPerSec === "number" && r.tokensPerSec > 0) tpsList.push(r.tokensPerSec)
         } catch (err) {
           if (err?.data?.state) appState = err.data.state
         }
         renderModels()
       }
+      const avgTps =
+        tpsList.length > 0
+          ? ` · 平均 ${(tpsList.reduce((a, b) => a + b, 0) / tpsList.length).toFixed(1)} tok/s`
+          : ""
       setBanner(
         okCount === selected.length ? "ok" : "err",
-        `检测完成：${okCount} / ${selected.length} 个模型通过`,
+        `检测完成：${okCount} / ${selected.length} 个模型通过${avgTps}`,
       )
     } finally {
       batchRunning = false

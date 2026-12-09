@@ -397,6 +397,8 @@ export function createDotGateway({
           let appliedServiceTier = requestedServiceTier
           const t0 = Date.now()
           let ttft = null
+          let firstTextAt = null
+          let lastTextAt = null
           let text = ""
           let effectiveModel = model
           let threadId = ""
@@ -406,7 +408,7 @@ export function createDotGateway({
               model,
               effort,
               serviceTier: requestedServiceTier,
-              inputItems: [{ text: { text: "Reply with exactly: OK" } }],
+              inputItems: [{ text: { text: "Write a concise 40-word technical explanation of TCP three-way handshake." } }],
               reasoningSummary: false,
               warmPool: s.warmThreadPool,
               sessionManager,
@@ -418,22 +420,35 @@ export function createDotGateway({
                 if ("appliedServiceTier" in ev) appliedServiceTier = ev.appliedServiceTier
               }
               if (ev.type === "text_delta") {
-                if (ttft === null) ttft = Date.now() - t0
+                const now = Date.now()
+                if (ttft === null) ttft = now - t0
+                if (firstTextAt === null) firstTextAt = now
+                lastTextAt = now
                 text += ev.delta
               }
               if (ev.type === "agent_message_completed" && !text && ev.text) text = ev.text
               if (ev.type === "token_usage") usage = ev.usage
               if (ev.type === "turn_completed") {
+                usage = ev.usage || usage
                 effectiveModel = ev.effectiveModel || effectiveModel
                 if ("serviceTier" in ev) appliedServiceTier = ev.serviceTier
                 if (ev.error) throw new Error(ev.error)
               }
             }
             const totalMs = Date.now() - t0
+            const ttftMs = ttft ?? totalMs
+            const outputTokens = Number(usage?.outputTokens || 0) || (text ? Math.max(1, Math.round(text.length / 3.5)) : 0)
+            const genMs =
+              firstTextAt !== null && lastTextAt !== null && lastTextAt > firstTextAt
+                ? lastTextAt - firstTextAt
+                : Math.max(1, totalMs - ttftMs)
+            const tokensPerSec = outputTokens > 0 && genMs > 0 ? Number((outputTokens / (genMs / 1000)).toFixed(1)) : null
             store.recordModelTest(model, {
               ok: true,
               latencyMs: totalMs,
-              ttftMs: ttft ?? totalMs,
+              ttftMs,
+              outputTokens,
+              tokensPerSec,
               effort,
               serviceTier: appliedServiceTier || "default",
               text: text.slice(0, 80),
@@ -447,8 +462,11 @@ export function createDotGateway({
               requestedServiceTier: requestedServiceTier || "default",
               appliedServiceTier: appliedServiceTier || "default",
               threadId,
-              ttftMs: ttft ?? totalMs,
+              ttftMs,
               latencyMs: totalMs,
+              genMs,
+              outputTokens,
+              tokensPerSec,
               reply: text,
               usage,
               state: store.publicView(),
@@ -541,10 +559,16 @@ export function createDotGateway({
               writeLine({ ...ev, elapsedMs: Date.now() - t0 })
             }
             const totalMs = Date.now() - t0
+            const ttftMs = ttft ?? totalMs
+            const outputTokens = Number(usage?.outputTokens || 0) || (text ? Math.max(1, Math.round(text.length / 3.5)) : 0)
+            const genMs = Math.max(1, totalMs - ttftMs)
+            const tokensPerSec = outputTokens > 0 && genMs > 0 ? Number((outputTokens / (genMs / 1000)).toFixed(1)) : null
             store.recordModelTest(model, {
               ok: true,
               latencyMs: totalMs,
-              ttftMs: ttft ?? totalMs,
+              ttftMs,
+              outputTokens,
+              tokensPerSec,
               effort,
               text: text.slice(0, 80),
             })
@@ -555,8 +579,10 @@ export function createDotGateway({
               model: effectiveModel,
               effort,
               serviceTier: appliedServiceTier || "default",
-              ttftMs: ttft ?? totalMs,
+              ttftMs,
               latencyMs: totalMs,
+              outputTokens,
+              tokensPerSec,
               text,
               reasoning,
               usage,
@@ -665,28 +691,94 @@ export async function startServer({
   host = process.env.CODEX_AEON_HOST || DEFAULT_LOCAL_HOST,
   statePath,
   silentOnBusy = false,
+  busyRetries = 12,
+  busyRetryDelayMs = 250,
 } = {}) {
   const actualPort = Number.isInteger(port) && port >= 0 && port < 65536 ? port : DEFAULT_LOCAL_PORT
-  const gw = createDotGateway({ port: actualPort, host, statePath })
 
-  await new Promise((resolve, reject) => {
-    const onError = (err) => {
+  const tryBindFresh = () =>
+    new Promise((resolve, reject) => {
+      const candidate = createDotGateway({ port: actualPort, host, statePath })
+      const onError = (err) => {
+        candidate.server.off("listening", onListening)
+        try {
+          candidate.server.close()
+        } catch {}
+        reject(err)
+      }
+      const onListening = () => {
+        candidate.server.off("error", onError)
+        resolve(candidate)
+      }
+      candidate.server.once("error", onError)
+      candidate.server.once("listening", onListening)
+      candidate.server.listen(actualPort, host)
+    })
+
+  let gw = null
+  let reused = false
+  const attempts = silentOnBusy ? Math.max(1, busyRetries + 1) : 1
+  for (let i = 0; i < attempts; i++) {
+    try {
+      gw = await tryBindFresh()
+      break
+    } catch (err) {
       if (err?.code === "EADDRINUSE" && silentOnBusy) {
-        resolve({ reused: true, port: actualPort })
+        if (i + 1 < attempts) {
+          await new Promise((r) => setTimeout(r, busyRetryDelayMs))
+          continue
+        }
+        reused = true
+        gw = createDotGateway({ port: actualPort, host, statePath })
+        break
+      }
+      throw err
+    }
+  }
+
+  const handle = { ...gw, port: gw.server.address()?.port ?? actualPort }
+
+  // Inside Magpie's plugin host (silentOnBusy), close the local HTTP server when the host's
+  // stdin pipe ends on reload so the replacement host can reclaim the port immediately.
+  if (silentOnBusy && process.stdin && typeof process.stdin.once === "function") {
+    const closeOnExit = () => {
+      try {
+        handle.server?.closeAllConnections?.()
+        handle.server?.close?.()
+      } catch {}
+    }
+    process.stdin.once("end", closeOnExit)
+    process.stdin.once("close", closeOnExit)
+  }
+
+  // If another short-lived plugin host still held the port during reload, keep watching until
+  // it exits and immediately reclaim the port with a fresh http.Server instance.
+  if (reused && silentOnBusy && actualPort > 0) {
+    let claiming = false
+    const timer = setInterval(async () => {
+      if (handle.server?.listening) {
+        clearInterval(timer)
         return
       }
-      reject(err)
-    }
-    gw.server.once("error", onError)
-    gw.server.listen(actualPort, host, () => {
-      gw.server.off("error", onError)
-      resolve({ reused: false, port: gw.server.address().port })
-    })
-  })
+      if (claiming) return
+      claiming = true
+      try {
+        const bound = await tryBindFresh()
+        handle.server = bound.server
+        handle.store = bound.store
+        handle.uiToken = bound.uiToken
+        handle.port = bound.server.address()?.port ?? actualPort
+        clearInterval(timer)
+      } catch (err) {
+        if (err?.code !== "EADDRINUSE") clearInterval(timer)
+      } finally {
+        claiming = false
+      }
+    }, 2000)
+    timer.unref?.()
+  }
 
-  const boundPort = gw.server.address()?.port ?? actualPort
-  gw.setBoundPort(boundPort)
-  return { ...gw, port: boundPort }
+  return handle
 }
 
 // Standalone launch: `node server.mjs` or `bun server.mjs`

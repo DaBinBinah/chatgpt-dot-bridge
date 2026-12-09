@@ -858,6 +858,32 @@ test("Local gateway HTTP server serves UI, /v1/models, /v1/responses, /v1/chat/c
   }
 })
 
+test("parseResponsesRequest reads additional_tools input items and skips non-conversation items; ultrafast default upgrades priority", () => {
+  const req = parseResponsesRequest(
+    {
+      model: "gpt-6-astra",
+      service_tier: "priority",
+      input: [
+        {
+          type: "additional_tools",
+          tools: [
+            { type: "function", name: "read_file", description: "Read", parameters: { type: "object", properties: { path: { type: "string" } } } },
+          ],
+        },
+        { type: "reasoning", summary: [] },
+        { type: "item_reference", id: "rs_1" },
+        { role: "user", content: [{ type: "input_text", text: "List files" }] },
+      ],
+    },
+    { defaultServiceTier: "ultrafast" },
+  )
+  assert.ok(req.dynamicTools.some((t) => t.function.name === "read_file"))
+  assert.equal(req.serviceTier, "ultrafast")
+  assert.equal(JSON.stringify(req.inputItems).includes("additional_tools"), false)
+  assert.match(JSON.stringify(req.inputItems), /List files/)
+  assert.equal(parseResponsesRequest({ model: "gpt-6-astra", service_tier: "priority", input: "hi" }).serviceTier, "fast")
+})
+
 test("Local gateway rejects foreign Origin / Host (CSRF + DNS rebinding) and keeps /health minimal", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "codex-aeon-test-"))
   const statePath = path.join(tmpDir, "state.json")
@@ -938,7 +964,8 @@ test("CodexAeonPlugin exposes valid Magpie/OpenCode provider hooks", async () =>
   assert.equal(hooks.auth.provider, "codex-aeon")
   assert.equal(hooks.auth.rotating, true)
   assert.ok(Array.isArray(hooks.auth.methods) && hooks.auth.methods.length === 2)
-  assert.ok(Array.isArray(hooks.auth.options) && hooks.auth.options.length === 5)
+  assert.ok(Array.isArray(hooks.auth.options) && hooks.auth.options.length === 6)
+  assert.ok(hooks.auth.options.some((o) => o.key === "ultrafast_mode"))
   assert.ok(hooks.auth.options.some((o) => o.key === "fast_mode"))
 
   const cfg = {}

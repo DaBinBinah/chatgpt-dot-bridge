@@ -252,6 +252,20 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
           },
         },
         {
+          key: "ultrafast_mode",
+          placement: "top",
+          default: false,
+          label: "Default Ultra Fast mode (service_tier='ultrafast')",
+          labels: {
+            zh: "默认开启 Ultra Fast 极速模式 (service_tier='ultrafast')",
+            en: "Default Ultra Fast mode (service_tier='ultrafast')",
+          },
+          description: "Sends serviceTier='ultrafast' on aeon_child Prewarm and AddUserMessage (highest speed tier on supported models).",
+          descriptions: {
+            zh: "调用方未显式关闭时，默认以 serviceTier='ultrafast' 发起请求（最高极速档，支持 gpt-6.2-sol / gpt-6.2-astra / gpt-6.1-sol / gpt-6-astra）。",
+          },
+        },
+        {
           key: "fast_mode",
           placement: "top",
           default: false,
@@ -463,7 +477,11 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             }
 
             const storeDefaultTier = normalizeServiceTier(localServiceRef?.store?.get?.()?.defaultServiceTier, null)
-            const optionDefaultTier = getBoolOption(magpie, "fast_mode", false) ? "fast" : null
+            const optionDefaultTier = getBoolOption(magpie, "ultrafast_mode", false)
+              ? "ultrafast"
+              : getBoolOption(magpie, "fast_mode", false)
+                ? "fast"
+                : null
             const defaults = {
               defaultEffort: getBoolOption(magpie, "ultra_effort", false) ? "ultra" : "medium",
               defaultServiceTier: storeDefaultTier || optionDefaultTier,

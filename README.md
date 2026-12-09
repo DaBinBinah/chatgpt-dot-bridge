@@ -14,7 +14,9 @@
   - 一键导入本机 `~/.codex/auth.json`、手动粘贴 JWT Access Token、文件导入、OAuth 自动续期（`https://auth.openai.com/oauth/token`）与 `ReadAccountRateLimits` 用量卡片；
   - 干净的 `aeon_child` 空闲预热线程池（按模型与 `service_tier` 隔离，零会话串扰）、多轮会话线程复用与 `previous_response_id` 多轮会话链；
   - 原生客户端工具调用闭环（`Prewarm.dynamicTools` + `Attach` `serverRequest.itemToolCall` + `ThreadService/RespondServerRequest`），完整支持 OpenAI Chat Completions `tool_calls`、OpenAI Responses `function_call` 与 Anthropic `tool_use`（含并行工具调用及超时自动降级重放）；
-  - 支持 `service_tier` 速度档位（`fast` / `priority` / `flex` / `ultrafast` / `default`，可通过请求体 `service_tier`、请求头 `X-Codex-Service-Tier`、Magpie 供应商选项 `fast_mode` 或界面「速度档位」配置）。
+  - 支持 `service_tier` 速度档位（`fast` / `priority` / `flex` / `ultrafast` / `default`，可通过请求体 `service_tier`、请求头 `X-Codex-Service-Tier`、Magpie 供应商选项 `fast_mode` / `ultrafast_mode` 或界面「速度档位」配置）；
+  - 兼容新版 Codex 客户端把工具放在 `additional_tools` 输入项里的请求格式；
+  - 测试台显示每个模型的输出速度（tok/s）、首字与总耗时。
 - **内置本地网关 & 测试台 UI**（默认 `http://127.0.0.1:14326`）：
   - 可在 Magpie 侧边栏「ChatGPT Dot」页面直接打开，也可直接在浏览器访问 `http://127.0.0.1:14326/`；
   - 支持速度档位切换（标准 / Fast / Flex）、协议检测、模型批量逐个检测与密钥管理（`cae_...`）；
@@ -51,6 +53,7 @@ npm start
 - 若通过 `CODEX_AEON_HOST` 绑定到非回环地址，`/v1/*` 强制要求 `cae_...` 调用密钥。
 - 借用 `~/.codex/auth.json` / Magpie Codex 登录时只读取 access token，绝不使用其 refresh token 续期（避免把 Codex CLI / Desktop 的登录挤掉）。
 - 凭据不写入日志；`/health` 不返回邮箱或 token。
+- Magpie 重载插件时，旧进程会释放 14326 端口，新进程自动接管，不会出现端口被占导致控制台打不开。
 
 ---
 
