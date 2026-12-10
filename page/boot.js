@@ -54,7 +54,9 @@
 
   try {
     const s = window.magpie?.service
-    if (typeof s === "string" && /^https?:\/\//.test(s)) service = s
+    if (typeof s === "string" && /^(https?:\/\/|\/)/.test(s)) {
+      service = new URL(s, location.href).href
+    }
   } catch {}
 
   let target = service || `http://127.0.0.1:${port}/`
@@ -73,22 +75,39 @@
     retryBtn.textContent = lang === "zh" ? "重试连接" : "Retry"
   }
 
-  // Magpie's plugin page CSP sets connect-src 'none' while allowing img-src from /_magpie/plugin/<id>/.
-  // Probing _magpie/service/health.svg via Image() both passes CSP cleanly and hits Magpie's servePageService
-  // (which wakes the plugin host if idle and reverse-proxies to 127.0.0.1:<port>/health.svg).
-  function resolveServiceProbeUrl() {
-    try {
-      if (service) return new URL("health.svg", service).href
-      const m = String(location.pathname || "").match(/^(\/_magpie\/plugin\/[^/]+\/)/)
-      if (m) return new URL(`${m[1]}_magpie/service/health.svg`, location.origin).href
-      return new URL("_magpie/service/health.svg", location.href).href
-    } catch {
-      return "_magpie/service/health.svg"
+  // Magpie's plugin page CSP sets connect-src 'none' and restricts img-src to /_magpie/plugin/<id>/.
+  // Always prefer the same-origin _magpie/service/health.svg URL first when hosted under
+  // /_magpie/plugin/<id>/ so Image() passes CSP and wakes Magpie's servePageService proxy;
+  // fall back to service/127.0.0.1 when opened directly outside Magpie.
+  function resolveServiceProbeUrls() {
+    const urls = []
+    const push = (u) => {
+      if (u && !urls.includes(u)) urls.push(u)
     }
+    try {
+      const m = String(location.pathname || "").match(/^(\/_magpie\/plugin\/[^/]+\/)/)
+      if (m) push(new URL(`${m[1]}_magpie/service/health.svg`, location.origin).href)
+    } catch {}
+    try {
+      if (service) {
+        const svcUrl = new URL("health.svg", service)
+        if (svcUrl.origin === location.origin) push(svcUrl.href)
+      }
+    } catch {}
+    try {
+      push(new URL("_magpie/service/health.svg", location.href).href)
+    } catch {}
+    try {
+      if (service) push(new URL("health.svg", service).href)
+    } catch {}
+    try {
+      push(`http://127.0.0.1:${port}/health.svg`)
+    } catch {}
+    return urls
   }
 
-  const probeBase = resolveServiceProbeUrl()
-  const probeOnce = (timeoutMs = 3500) =>
+  const probeUrls = resolveServiceProbeUrls()
+  const probeUrl = (base, timeoutMs) =>
     new Promise((resolve) => {
       const img = new Image()
       let settled = false
@@ -103,8 +122,16 @@
       const timer = setTimeout(() => finish(false), timeoutMs)
       img.onload = () => finish(true)
       img.onerror = () => finish(false)
-      img.src = `${probeBase}${probeBase.includes("?") ? "&" : "?"}t=${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+      img.src = `${base}${base.includes("?") ? "&" : "?"}t=${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
     })
+
+  const probeOnce = async (timeoutMs = 3500) => {
+    for (const base of probeUrls) {
+      const ok = await probeUrl(base, timeoutMs)
+      if (ok) return true
+    }
+    return false
+  }
 
   const enterConsole = () => {
     setBar(100, false)
