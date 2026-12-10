@@ -119,12 +119,143 @@
   }
 
   .page {
-    max-width: 720px;
+    max-width: 960px;
     margin: 0 auto;
-    padding: 22px 20px 80px;
+    padding: 24px 28px 88px;
     display: flex;
     flex-direction: column;
+    gap: 20px;
+  }
+
+  .workspace-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
     gap: 18px;
+    align-items: start;
+  }
+  .workspace-grid > .section {
+    min-width: 0;
+  }
+  .pref-stack {
+    display: flex;
+    flex-direction: column;
+  }
+  .pref-item {
+    position: relative;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pref-item + .pref-item::before {
+    content: "";
+    position: absolute;
+    left: 16px;
+    right: 16px;
+    top: 0;
+    height: 1px;
+    background: var(--divider);
+  }
+  .pref-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .pref-label {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text);
+  }
+  .pref-note {
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+  }
+  .connect-block {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .connect-block + .connect-block {
+    border-top: 1px solid var(--divider);
+  }
+  .connect-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .connect-label {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text);
+  }
+  .connect-tip {
+    font-size: 11.5px;
+    color: var(--text-tertiary);
+  }
+  .keys-card-body {
+    border-top: 1px solid var(--divider);
+  }
+
+  /* Collapsible Advanced Section */
+  details.advanced-panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: var(--card-shadow);
+    overflow: hidden;
+  }
+  details.advanced-panel > summary {
+    list-style: none;
+    cursor: pointer;
+    padding: 13px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    user-select: none;
+    transition: background-color .15s var(--ease);
+  }
+  details.advanced-panel > summary::-webkit-details-marker { display: none; }
+  details.advanced-panel > summary:hover { background: var(--surface-subtle); }
+  .adv-summary-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .adv-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text);
+  }
+  .adv-sub {
+    font-size: 12px;
+    color: var(--text-tertiary);
+  }
+  .adv-chevron {
+    color: var(--text-tertiary);
+    transition: transform .18s var(--ease);
+    flex-shrink: 0;
+  }
+  details.advanced-panel[open] .adv-chevron {
+    transform: rotate(90deg);
+  }
+  .adv-body {
+    border-top: 1px solid var(--divider);
+  }
+
+  @media (max-width: 820px) {
+    .workspace-grid {
+      grid-template-columns: 1fr;
+    }
+    .page {
+      padding: 20px 16px 86px;
+    }
   }
 
   /* Header */
@@ -936,9 +1067,9 @@
     z-index: 40;
   }
   .dock-inner {
-    max-width: 720px;
+    max-width: 960px;
     margin: 0 auto;
-    padding: 10px 20px;
+    padding: 10px 28px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1094,10 +1225,10 @@
       </div>
     </header>
 
-    <!-- Section 1: Upstream Codex Auth -->
-    <section class="section" aria-label="上游连接">
+    <!-- Section 1: Account & Quota -->
+    <section class="section" aria-label="账号与配额">
       <div class="section-head">
-        <span class="section-title">上游连接</span>
+        <span class="section-title">账号与配额</span>
       </div>
       <div class="card">
         <div class="upstream-main">
@@ -1105,7 +1236,7 @@
             <span id="upDot" class="dot"></span>
             <div class="upstream-text">
               <div class="upstream-primary">
-                <span id="upStatusText" class="upstream-who">正在读取上游凭据…</span>
+                <span id="upStatusText" class="upstream-who">正在读取登录状态…</span>
                 <span id="upPlanTag" class="plan-tag" hidden></span>
               </div>
               <div id="upSubText" class="upstream-sub" hidden></div>
@@ -1119,14 +1250,14 @@
         <div id="quotaStrip" class="quota-strip" hidden>
           <div class="quota-item">
             <div class="quota-head">
-              <span>5 小时配额</span>
+              <span>5 小时额度</span>
               <span id="quota5hVal" class="quota-val">—</span>
             </div>
             <div class="quota-bar"><i id="quota5hBar" style="width:0%"></i></div>
           </div>
           <div class="quota-item">
             <div class="quota-head">
-              <span>7 天配额</span>
+              <span>7 天额度</span>
               <span id="quota7dVal" class="quota-val">—</span>
             </div>
             <div class="quota-bar"><i id="quota7dBar" style="width:0%"></i></div>
@@ -1135,119 +1266,104 @@
       </div>
     </section>
 
-    <!-- Section 2: Gateway & Protocol -->
-    <section class="section" aria-label="网关与协议">
-      <div class="section-head">
-        <span class="section-title">网关与协议</span>
-      </div>
-      <div class="card">
-        <div class="setting-row">
-          <label class="setting-label" for="nameInput">名称</label>
-          <div class="setting-control">
-            <input id="nameInput" type="text" value="ChatGPT Dot" autocomplete="off">
-          </div>
+    <!-- Two-Column Workspace: Everyday Preferences + Quick Connect -->
+    <div class="workspace-grid">
+      <!-- Left: Everyday Preferences -->
+      <section class="section" aria-label="常用设置">
+        <div class="section-head">
+          <span class="section-title">常用设置</span>
         </div>
-
-        <div class="setting-row align-top">
-          <label class="setting-label" for="idInput">标识 ID</label>
-          <div class="setting-control">
-            <input id="idInput" class="mono" type="text" value="codex-aeon" autocomplete="off" spellcheck="false">
-            <div class="subtext">在 Agent 中通过 <span id="idHint" class="mono">codex-aeon</span>/&lt;model&gt; 引用</div>
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <div class="setting-label">协议</div>
-          <div class="setting-control">
-            <div class="seg" id="protoSeg" role="group" aria-label="API 协议">
-              <button type="button" data-proto="responses" class="active">OpenAI Responses</button>
-              <button type="button" data-proto="chat">OpenAI 兼容</button>
-              <button type="button" data-proto="anthropic">Anthropic 兼容</button>
+        <div class="card pref-stack">
+          <div class="pref-item">
+            <div class="pref-head">
+              <span class="pref-label">响应速度</span>
+              <div class="seg" id="serviceTierSeg" role="group" aria-label="默认速度档位">
+                <button type="button" data-tier="" class="active">标准</button>
+                <button type="button" data-tier="fast">Fast</button>
+                <button type="button" data-tier="ultrafast">Ultra Fast</button>
+                <button type="button" data-tier="flex">Flex</button>
+              </div>
             </div>
+            <div id="serviceTierHint" class="pref-note">标准速度，不额外消耗额度。</div>
           </div>
-        </div>
 
-        <div class="setting-row align-top">
-          <div class="setting-label">速度档位</div>
-          <div class="setting-control">
-            <div class="seg" id="serviceTierSeg" role="group" aria-label="默认速度档位">
-              <button type="button" data-tier="" class="active">标准</button>
-              <button type="button" data-tier="fast">Fast</button>
-              <button type="button" data-tier="ultrafast">Ultra Fast</button>
-              <button type="button" data-tier="flex">Flex</button>
+          <div class="pref-item">
+            <div class="pref-head">
+              <span class="pref-label">思考深度</span>
+              <div class="seg" id="effortSeg" role="group" aria-label="默认思考等级">
+                <button type="button" data-effort="low">Low</button>
+                <button type="button" data-effort="medium">Medium</button>
+                <button type="button" data-effort="high">High</button>
+                <button type="button" data-effort="xhigh">XHigh</button>
+                <button type="button" data-effort="max" class="active">Max</button>
+              </div>
             </div>
-            <div id="serviceTierHint" class="subtext">默认按标准档位调用；请求体传 service_tier（fast / ultrafast / priority / flex / default）或请求头 X-Codex-Service-Tier 可按次覆盖。</div>
+            <div id="effortHint" class="pref-note">默认最高思考深度，适合复杂推理任务。</div>
           </div>
-        </div>
 
-        <div class="setting-row align-top">
-          <div class="setting-label">思考等级</div>
-          <div class="setting-control">
-            <div class="seg" id="effortSeg" role="group" aria-label="默认思考等级">
-              <button type="button" data-effort="low">Low</button>
-              <button type="button" data-effort="medium">Medium</button>
-              <button type="button" data-effort="high">High</button>
-              <button type="button" data-effort="xhigh">XHigh</button>
-              <button type="button" data-effort="max" class="active">Max</button>
+          <div class="pref-item">
+            <div class="pref-head">
+              <span class="pref-label">上下文长度</span>
+              <div class="seg" id="contextWindowSeg" role="group" aria-label="上下文窗口模式">
+                <button type="button" data-maxctx="1" class="active">最大 872K</button>
+                <button type="button" data-maxctx="0">官方默认</button>
+              </div>
             </div>
-            <div id="effortHint" class="subtext">默认 Max（单回合最高推理深度）；请求体 reasoning.effort / reasoning_effort / output_config.effort 或请求头 X-Codex-Reasoning-Effort 可按次覆盖。</div>
+            <div id="contextWindowHint" class="pref-note">已开启超长对话模式（有效窗口约 828K）。</div>
           </div>
         </div>
+      </section>
 
-        <div class="setting-row align-top">
-          <div class="setting-label">上下文窗口</div>
-          <div class="setting-control">
-            <div class="seg" id="contextWindowSeg" role="group" aria-label="上下文窗口模式">
-              <button type="button" data-maxctx="1" class="active">最大 872K</button>
-              <button type="button" data-maxctx="0">官方默认</button>
+      <!-- Right: External Client Connect (Base URL + Protocol + Access Keys together) -->
+      <section class="section" aria-label="接入其他软件">
+        <div class="section-head">
+          <span class="section-title">接入其他软件</span>
+        </div>
+        <div class="card">
+          <div class="connect-block">
+            <div class="connect-label-row">
+              <label class="connect-label" for="baseUrlInput">接口地址</label>
+              <span class="connect-tip">填到 Cherry Studio / Claude Code / Cursor 等软件</span>
             </div>
-            <div id="contextWindowHint" class="subtext">已开启最大 872K（有效窗口 828.4K；请求头 X-Codex-Context-Window 可按次覆盖）。</div>
-          </div>
-        </div>
-
-        <div class="setting-row">
-          <label class="setting-label" for="baseUrlInput">Base URL</label>
-          <div class="setting-control">
             <div class="input-wrap">
               <input id="baseUrlInput" class="mono" type="text" value="http://127.0.0.1:14326/v1" autocomplete="off" spellcheck="false">
-              <button type="button" id="copyUrlBtn" class="input-action" title="复制 Base URL" aria-label="复制 Base URL">
+              <button type="button" id="copyUrlBtn" class="input-action" title="复制接口地址" aria-label="复制接口地址">
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <rect x="5.5" y="5.5" width="8" height="8" rx="1.8"/>
                   <path d="M10.5 5.5V3.8A1.3 1.3 0 0 0 9.2 2.5H3.8A1.3 1.3 0 0 0 2.5 3.8v5.4a1.3 1.3 0 0 0 1.3 1.3h1.7"/>
                 </svg>
               </button>
             </div>
+            <div class="seg" id="protoSeg" role="group" aria-label="API 协议">
+              <button type="button" data-proto="responses" class="active">OpenAI Responses</button>
+              <button type="button" data-proto="chat">OpenAI 兼容</button>
+              <button type="button" data-proto="anthropic">Anthropic 兼容</button>
+            </div>
           </div>
-        </div>
 
-        <div class="setting-row align-top">
-          <label class="setting-label" for="trialModelInput">连通性</label>
-          <div class="setting-control">
-            <div class="inline nowrap">
-              <input id="trialModelInput" class="grow mono" type="text" placeholder="试用模型 ID（留空自动选取）" autocomplete="off" spellcheck="false">
-              <button type="button" class="btn" id="detectProtoBtn">检测协议</button>
-              <button type="button" class="btn subtle" id="batchTestBtn">逐个检测已选模型</button>
-            </div>
-            <div id="protoBanner" class="banner" role="status" aria-live="polite">
-              <div class="banner-body">
-                <span id="protoBannerDot" class="dot"></span>
-                <span id="protoBannerText" class="banner-text"></span>
+          <div class="keys-card-body">
+            <div class="connect-block" style="padding-bottom:8px">
+              <div class="connect-label-row">
+                <span class="connect-label">访问密钥（API Key）</span>
+                <span class="connect-tip">外部软件请求时必填</span>
               </div>
-              <button type="button" id="dismissBannerBtn" class="icon-btn" title="关闭提示" aria-label="关闭提示">
-                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
-                  <path d="M4 4l8 8M12 4l-8 8"/>
-                </svg>
-              </button>
             </div>
+            <div id="accountsList"></div>
+            <button type="button" class="acct-add" id="addKeyBtn">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+                <path d="M8 3.2v9.6M3.2 8h9.6"/>
+              </svg>
+              <span>新建密钥</span>
+            </button>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
+    </div>
 
     <!-- Section 3: Models -->
-    <section class="section" aria-label="模型">
+    <section class="section" aria-label="可用模型">
       <div class="section-head">
-        <span class="section-title">模型</span>
+        <span class="section-title">可用模型</span>
         <div class="section-aux">
           <span id="selectedCountHint"></span>
           <button type="button" class="link-btn" id="selectAllBtn">全选</button>
@@ -1267,35 +1383,69 @@
               <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.65"/>
               <path d="M13.5 2.75v2.75h-2.75"/>
             </svg>
-            <span>重新获取模型</span>
+            <span>刷新模型</span>
           </button>
         </div>
 
         <div id="modelGrid" class="model-grid"></div>
 
         <div class="models-footer">
-          <input id="customModelInput" class="grow mono" type="text" placeholder="添加自定义模型 ID…" autocomplete="off" spellcheck="false">
+          <input id="customModelInput" class="grow mono" type="text" placeholder="手动添加自定义模型 ID…" autocomplete="off" spellcheck="false">
           <button type="button" class="btn subtle" id="addModelBtn">添加</button>
         </div>
       </div>
     </section>
 
-    <!-- Section 4: Caller API Keys -->
-    <section class="section" aria-label="访问密钥">
-      <div class="section-head">
-        <span class="section-title">访问密钥</span>
+    <!-- Section 4: Collapsible Advanced & Diagnostics -->
+    <details id="advancedPanel" class="advanced-panel">
+      <summary>
+        <div class="adv-summary-left">
+          <span class="adv-title">高级设置与连通性检测</span>
+          <span class="adv-sub">显示名称、提供商 ID、逐模型测速</span>
+        </div>
+        <svg class="adv-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 3.5l4.5 4.5L6 12.5"/>
+        </svg>
+      </summary>
+      <div class="adv-body">
+        <div class="setting-row">
+          <label class="setting-label" for="nameInput">显示名称</label>
+          <div class="setting-control">
+            <input id="nameInput" type="text" value="ChatGPT Dot" autocomplete="off">
+          </div>
+        </div>
+
+        <div class="setting-row align-top">
+          <label class="setting-label" for="idInput">提供商 ID</label>
+          <div class="setting-control">
+            <input id="idInput" class="mono" type="text" value="codex-aeon" autocomplete="off" spellcheck="false">
+            <div class="subtext">在 Agent 中通过 <span id="idHint" class="mono">codex-aeon</span>/&lt;model&gt; 引用</div>
+          </div>
+        </div>
+
+        <div class="setting-row align-top">
+          <label class="setting-label" for="trialModelInput">连通性测试</label>
+          <div class="setting-control">
+            <div class="inline nowrap">
+              <input id="trialModelInput" class="grow mono" type="text" placeholder="测试模型 ID（留空自动选）" autocomplete="off" spellcheck="false">
+              <button type="button" class="btn" id="detectProtoBtn">检测协议</button>
+              <button type="button" class="btn subtle" id="batchTestBtn">逐个检测已选模型</button>
+            </div>
+            <div id="protoBanner" class="banner" role="status" aria-live="polite">
+              <div class="banner-body">
+                <span id="protoBannerDot" class="dot"></span>
+                <span id="protoBannerText" class="banner-text"></span>
+              </div>
+              <button type="button" id="dismissBannerBtn" class="icon-btn" title="关闭提示" aria-label="关闭提示">
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+                  <path d="M4 4l8 8M12 4l-8 8"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
-      <div class="subtext" style="margin:0 4px 8px">调用 /v1 接口时用 Authorization: Bearer 或 x-api-key 携带下面任一密钥。</div>
-      <div class="card">
-        <div id="accountsList"></div>
-        <button type="button" class="acct-add" id="addKeyBtn">
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
-            <path d="M8 3.2v9.6M3.2 8h9.6"/>
-          </svg>
-          <span>添加密钥</span>
-        </button>
-      </div>
-    </section>
+    </details>
   </main>
 
   <!-- Sticky Frosted Action Dock -->
@@ -1546,13 +1696,13 @@
     }
     const hint = $("serviceTierHint")
     if (tier === "ultrafast") {
-      hint.textContent = "已启用默认 Ultra Fast（aeon_child 传 serviceTier=\"ultrafast\"，最高速度档；支持 gpt-6.2-sol / gpt-6.2-astra / gpt-6.1-sol / gpt-6-astra，不支持的模型由服务端自动回落；请求传 service_tier=\"default\" 可单次关闭）。"
+      hint.textContent = "最高速度档，不支持的模型会自动回落到标准档。"
     } else if (tier === "fast") {
-      hint.textContent = "已启用默认 Fast（aeon_child 传 serviceTier=\"fast\"，生成提速约 1.5x~2x，部分模型增加配额消耗；请求传 service_tier=\"default\" 可单次关闭）。"
+      hint.textContent = "提速约 1.5–2 倍，部分模型会稍微多消耗一点额度。"
     } else if (tier === "flex") {
-      hint.textContent = "已启用默认 Flex（serviceTier=\"flex\"）；请求体传 service_tier 或请求头 X-Codex-Service-Tier 可按次覆盖。"
+      hint.textContent = "低优先级弹性档位，适合不急的后台任务。"
     } else {
-      hint.textContent = "默认按标准档位调用；请求体传 service_tier（fast / ultrafast / priority / flex / default）或请求头 X-Codex-Service-Tier 可按次覆盖。"
+      hint.textContent = "标准速度，不额外消耗额度。"
     }
   }
 
@@ -1565,9 +1715,15 @@
     }
     const hint = $("effortHint")
     if (eff === "max") {
-      hint.textContent = "默认 Max（单回合最高推理深度，全系 8 个模型均支持）；请求体 reasoning.effort 或请求头 X-Codex-Reasoning-Effort 可按次覆盖。"
+      hint.textContent = "默认最高思考深度，适合复杂推理任务。"
+    } else if (eff === "xhigh") {
+      hint.textContent = "深度思考，兼顾质量与等待时间。"
+    } else if (eff === "high") {
+      hint.textContent = "较深思考，适合日常编码和写作。"
+    } else if (eff === "medium") {
+      hint.textContent = "均衡思考，响应更快。"
     } else {
-      hint.textContent = `默认 ${eff} 思考等级；请求体 reasoning.effort / reasoning_effort / output_config.effort 或请求头 X-Codex-Reasoning-Effort 可按次覆盖。`
+      hint.textContent = "轻度思考，回复最快。"
     }
   }
 
@@ -1580,9 +1736,9 @@
     }
     const hint = $("contextWindowHint")
     if (enabled) {
-      hint.textContent = "已开启最大 872K（Prewarm 传入 872000，95% 有效窗口 828.4K；请求头 X-Codex-Context-Window 可按次覆盖）。"
+      hint.textContent = "已开启超长对话模式（有效窗口约 828K）。"
     } else {
-      hint.textContent = "已切回官方默认窗口（gpt-6.2-astra 272K，gpt-6.2-sol·6.1-terra·6.1-sol 500K）。"
+      hint.textContent = "使用官方默认窗口长度（272K–500K）。"
     }
   }
 
@@ -1979,6 +2135,11 @@
       const on = b === btn
       b.classList.toggle("active", on)
       b.setAttribute("aria-pressed", String(on))
+    }
+    const cur = $("baseUrlInput").value.trim().replace(/\/+$/, "")
+    const localRoot = `http://127.0.0.1:${appState.port}`
+    if (cur === localRoot || cur === `${localRoot}/v1`) {
+      $("baseUrlInput").value = appState.protocol === "anthropic" ? localRoot : `${localRoot}/v1`
     }
     updateDirtyState()
   })

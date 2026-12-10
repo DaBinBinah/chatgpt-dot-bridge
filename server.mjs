@@ -806,10 +806,13 @@ export function createDotGateway({
       if (
         method === "POST" &&
         (pathname === "/v1/responses" ||
+          pathname === "/v1/v1/responses" ||
           pathname === "/responses" ||
           pathname === "/v1/chat/completions" ||
+          pathname === "/v1/v1/chat/completions" ||
           pathname === "/chat/completions" ||
           pathname === "/v1/messages" ||
+          pathname === "/v1/v1/messages" ||
           pathname === "/messages")
       ) {
         const raw = await readReqBody(req, 32 * 1024 * 1024)

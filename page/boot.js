@@ -59,6 +59,8 @@
     }
   } catch {}
 
+  const serviceBase = service ? (service.endsWith("/") ? service : `${service}/`) : ""
+
   let target = service || `http://127.0.0.1:${port}/`
   try {
     const u = new URL(target, location.href)
@@ -75,62 +77,123 @@
     retryBtn.textContent = lang === "zh" ? "重试连接" : "Retry"
   }
 
-  // Magpie's plugin page CSP sets connect-src 'none' and restricts img-src to /_magpie/plugin/<id>/.
-  // Always prefer the same-origin _magpie/service/health.svg URL first when hosted under
-  // /_magpie/plugin/<id>/ so Image() passes CSP and wakes Magpie's servePageService proxy;
-  // fall back to service/127.0.0.1 when opened directly outside Magpie.
-  function resolveServiceProbeUrls() {
+  function resolveProbeUrls(file) {
     const urls = []
     const push = (u) => {
       if (u && !urls.includes(u)) urls.push(u)
     }
     try {
       const m = String(location.pathname || "").match(/^(\/_magpie\/plugin\/[^/]+\/)/)
-      if (m) push(new URL(`${m[1]}_magpie/service/health.svg`, location.origin).href)
+      if (m) push(new URL(`${m[1]}_magpie/service/${file}`, location.origin).href)
     } catch {}
     try {
-      if (service) {
-        const svcUrl = new URL("health.svg", service)
+      if (serviceBase) {
+        const svcUrl = new URL(file, serviceBase)
         if (svcUrl.origin === location.origin) push(svcUrl.href)
       }
     } catch {}
     try {
-      push(new URL("_magpie/service/health.svg", location.href).href)
+      push(new URL(`_magpie/service/${file}`, location.href).href)
     } catch {}
     try {
-      if (service) push(new URL("health.svg", service).href)
+      if (serviceBase) push(new URL(file, serviceBase).href)
     } catch {}
     try {
-      push(`http://127.0.0.1:${port}/health.svg`)
+      push(`http://127.0.0.1:${port}/${file}`)
     } catch {}
     return urls
   }
 
-  const probeUrls = resolveServiceProbeUrls()
-  const probeUrl = (base, timeoutMs) =>
+  const svgProbeUrls = resolveProbeUrls("health.svg")
+  const jsonProbeUrls = resolveProbeUrls("health").filter((u) => {
+    try {
+      return new URL(u).origin === location.origin
+    } catch {
+      return false
+    }
+  })
+
+  const probeImage = (base, timeoutMs) =>
     new Promise((resolve) => {
+      const started = Date.now()
       const img = new Image()
       let settled = false
-      const finish = (ok) => {
+      const finish = (ok, kind) => {
         if (settled) return
         settled = true
         clearTimeout(timer)
         img.onload = null
         img.onerror = null
-        resolve(ok)
+        resolve({ ok, kind, ms: Date.now() - started })
       }
-      const timer = setTimeout(() => finish(false), timeoutMs)
-      img.onload = () => finish(true)
-      img.onerror = () => finish(false)
+      const timer = setTimeout(() => finish(false, "timeout"), timeoutMs)
+      img.onload = () => finish(true, "ok")
+      img.onerror = () => finish(false, "error")
       img.src = `${base}${base.includes("?") ? "&" : "?"}t=${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
     })
 
-  const probeOnce = async (timeoutMs = 3500) => {
-    for (const base of probeUrls) {
-      const ok = await probeUrl(base, timeoutMs)
-      if (ok) return true
+  const probeFetch = async (base, timeoutMs) => {
+    const started = Date.now()
+    const ctl = typeof AbortController === "function" ? new AbortController() : null
+    const timer = setTimeout(() => {
+      try {
+        ctl?.abort()
+      } catch {}
+    }, timeoutMs)
+    try {
+      const url = `${base}${base.includes("?") ? "&" : "?"}t=${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
+      const res = await fetch(url, {
+        cache: "no-store",
+        credentials: "same-origin",
+        signal: ctl?.signal,
+      })
+      clearTimeout(timer)
+      if (res.ok) return { ok: true, kind: "ok", ms: Date.now() - started }
+      return { ok: false, kind: `http_${res.status}`, ms: Date.now() - started }
+    } catch (e) {
+      clearTimeout(timer)
+      const ms = Date.now() - started
+      const kind = ctl?.signal?.aborted ? "timeout" : "blocked"
+      return { ok: false, kind, ms }
     }
-    return false
+  }
+
+  // Race all candidate probes in parallel so a single healthy path enters immediately
+  // without waiting sequentially for blocked/unreachable URLs to time out.
+  const probeOnce = async (timeoutMs = 2500) => {
+    const tasks = [
+      ...jsonProbeUrls.map((u) => probeFetch(u, timeoutMs)),
+      ...svgProbeUrls.map((u) => probeImage(u, timeoutMs)),
+    ]
+    if (!tasks.length) return { ok: false, allFastBlocked: true }
+
+    return new Promise((resolve) => {
+      let pending = tasks.length
+      let done = false
+      const results = []
+      for (const p of tasks) {
+        p.then((r) => {
+          if (done) return
+          if (r.ok) {
+            done = true
+            resolve({ ok: true, allFastBlocked: false })
+            return
+          }
+          results.push(r)
+          pending -= 1
+          if (pending === 0) {
+            done = true
+            // If every single probe errored/blocked instantaneously (<200ms) with no HTTP 5xx/timeout,
+            // the host webview CSP is blocking subresource probes even though direct navigation works.
+            const sawServerNotReady = results.some(
+              (x) => x.kind === "timeout" || (x.kind && x.kind.startsWith("http_")),
+            )
+            const allFast = results.every((x) => x.ms < 200)
+            resolve({ ok: false, allFastBlocked: !sawServerNotReady && allFast })
+          }
+        })
+      }
+    })
   }
 
   const enterConsole = () => {
@@ -142,7 +205,7 @@
       try {
         location.replace(target)
       } catch {}
-    }, 80)
+    }, 60)
   }
 
   let running = false
@@ -162,9 +225,10 @@
     if (hint) hint.hidden = true
     if (actions) actions.hidden = true
 
-    const maxAttempts = 20
+    const maxAttempts = 15
+    let fastBlockedStreak = 0
     for (let i = 1; i <= maxAttempts; i++) {
-      const pct = Math.min(86, 24 + i * 3)
+      const pct = Math.min(86, 24 + i * 4)
       setBar(pct, false)
       say(
         i === 1
@@ -176,13 +240,25 @@
             : `Waiting for local console (${i}/${maxAttempts})…`,
         false,
       )
-      const ok = await probeOnce(i <= 3 ? 2500 : 3500)
-      if (ok) {
+      const res = await probeOnce(i <= 3 ? 2000 : 3000)
+      if (res.ok) {
         running = false
         enterConsole()
         return
       }
-      await new Promise((r) => setTimeout(r, i <= 5 ? 400 : 900))
+      if (res.allFastBlocked) {
+        fastBlockedStreak += 1
+        // After 2 consecutive instant CSP blocks (~0.9s), navigate directly to target
+        // rather than trapping the user on a false "unavailable" screen.
+        if (fastBlockedStreak >= 2 && target) {
+          running = false
+          enterConsole()
+          return
+        }
+      } else {
+        fastBlockedStreak = 0
+      }
+      await new Promise((r) => setTimeout(r, i <= 5 ? 450 : 900))
     }
 
     running = false
@@ -196,17 +272,16 @@
     if (hint) {
       hint.textContent =
         lang === "zh"
-          ? `插件本地服务可能仍在冷启动、端口 ${port} 被其他程序占用，或插件主机尚未唤醒。点击「重试连接」或重启 Magpie 即可恢复。`
-          : `The plugin local service may still be starting, port ${port} may be busy, or the plugin host has not woken yet. Click Retry or restart Magpie.`
+          ? `插件本地服务可能仍在冷启动、端口 ${port} 被其他程序占用，或插件主机尚未唤醒。点击「重试连接」或「直接打开」即可进入。`
+          : `The plugin local service may still be starting, port ${port} may be busy, or the plugin host has not woken yet. Click Retry or Open Directly.`
       hint.hidden = false
     }
     if (actions) actions.hidden = false
 
-    // Keep watching quietly in the background while visible so recovery auto-enters cleanly.
     bgTimer = setInterval(async () => {
       if (!pageVisible || running) return
-      const ok = await probeOnce(2500)
-      if (ok) {
+      const res = await probeOnce(2500)
+      if (res.ok) {
         stopBgWatch()
         enterConsole()
       }
