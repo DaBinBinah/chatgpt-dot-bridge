@@ -1296,6 +1296,8 @@
                 <button type="button" data-effort="high">High</button>
                 <button type="button" data-effort="xhigh">XHigh</button>
                 <button type="button" data-effort="max" class="active">Max</button>
+                <button type="button" data-effort="ultra">Ultra</button>
+                <button type="button" data-effort="persistent">Persistent ∞</button>
               </div>
             </div>
             <div id="effortHint" class="pref-note">默认最高思考深度，适合复杂推理任务。</div>
@@ -1710,11 +1712,18 @@
     const eff = appState?.defaultEffort || "max"
     for (const btn of $("effortSeg").querySelectorAll("button[data-effort]")) {
       const on = btn.dataset.effort === eff
+      if (["ultra", "persistent"].includes(btn.dataset.effort)) {
+        btn.hidden = !on && !appState.models.some(m => m.id === "gpt-6.3-astra" && m.efforts?.includes(btn.dataset.effort))
+      }
       btn.classList.toggle("active", on)
       btn.setAttribute("aria-pressed", String(on))
     }
     const hint = $("effortHint")
-    if (eff === "max") {
+    if (eff === "persistent") {
+      hint.textContent = "GPT-6.3 Astra 持续处理长任务，可能耗时更久。其他模型使用 Max。"
+    } else if (eff === "ultra") {
+      hint.textContent = "GPT-6.3 Astra 最高推理深度，可自动委派任务。其他模型使用 Max。"
+    } else if (eff === "max") {
       hint.textContent = "默认最高思考深度，适合复杂推理任务。"
     } else if (eff === "xhigh") {
       hint.textContent = "深度思考，兼顾质量与等待时间。"

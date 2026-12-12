@@ -25,6 +25,8 @@ magpie plugin login codex-aeon
 ## 功能
 
 - 支持 OpenAI（Responses / Chat）和 Anthropic 接口、工具调用、Fast / Ultra Fast 速度档位
+- `gpt-6.3-astra` 支持传递 `ultra`（最高推理与自动委派）和 `persistent`（持续处理长任务），与 Ultra Fast 加速无关。更新后请刷新模型列表；实际可用性取决于 Dot 上游。其他模型仍将这两档映射为 `max`。
+- 设置思考档位：Responses 用 `reasoning.effort`，Chat 用 `reasoning_effort`，Anthropic 用 `output_config.effort`。Persistent 不会让本地网关自动续跑或取消超时。
 - 自带测试台：看 5h / 7d 剩余额度、测模型连通性和输出速度
 
 ## 安全

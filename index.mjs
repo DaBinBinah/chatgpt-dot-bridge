@@ -153,6 +153,11 @@ function mergeWithImageModels(models) {
   return out
 }
 
+function reasoningVariants(m) {
+  const efforts = m.efforts || ["low", "medium", "high", "xhigh", "max"]
+  return Object.fromEntries(efforts.map(e => [e, e === "ultra" || e === "persistent" ? { reasoningEffort: e } : {}]))
+}
+
 function toConfigModel(m, { maxContextWindow = true } = {}) {
   if (m.imageOutput || isImageGenerationModel(m.id)) {
     return {
@@ -180,7 +185,7 @@ function toConfigModel(m, { maxContextWindow = true } = {}) {
       also: [NPM_RESPONSES, NPM_ANTHROPIC],
     }
   }
-  const variants = Object.fromEntries((m.efforts || ["low", "medium", "high", "xhigh", "max"]).map((e) => [e, {}]))
+  const variants = reasoningVariants(m)
   const serviceTiers = toMagpieServiceTiers(m.serviceTiers)
   const fast = serviceTiers.includes("priority")
   return {
@@ -243,7 +248,7 @@ function toRuntimeModel(m, { maxContextWindow = true } = {}) {
       also: [NPM_RESPONSES, NPM_ANTHROPIC],
     }
   }
-  const variants = Object.fromEntries((m.efforts || ["low", "medium", "high", "xhigh", "max"]).map((e) => [e, {}]))
+  const variants = reasoningVariants(m)
   const serviceTiers = toMagpieServiceTiers(m.serviceTiers)
   const fast = serviceTiers.includes("priority")
   return {

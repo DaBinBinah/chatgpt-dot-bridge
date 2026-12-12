@@ -6,7 +6,7 @@ import fs from "node:fs"
 import http from "node:http"
 import { DEFAULT_MODELS, DEFAULT_IMAGE_MODELS, MAX_MODEL_CONTEXT_WINDOW, CHATGPT_CODEX_IMAGES_GEN_URL, CHATGPT_CODEX_IMAGES_EDIT_URL, isImageGenerationModel, toMagpieServiceTiers, normalizeEffort, clampEffortForModel, mapThinkingBudgetToEffort, normalizeModelContextWindow, normalizeServiceTier, stripProviderPrefix, RPC_METHODS } from "../lib/constants.mjs"
 import { decodeJwtPayload, extractTokenMeta, parseCodexAuthText, readLocalCodexAuth, resolveUpstreamCredential, sanitizeUpstreamAccountId } from "../lib/auth.mjs"
-import { AeonChildSessionManager, buildAsbHeaders, credPrincipalKey, isContextWindowExceededError } from "../lib/aeon-client.mjs"
+import { AeonChildSessionManager, buildAsbHeaders, credPrincipalKey, isContextWindowExceededError, listLiveModels } from "../lib/aeon-client.mjs"
 import { buildModelsListResponse, parseResponsesRequest, parseChatRequest, parseAnthropicRequest, executeProtocolRequest, classifyProtocolError } from "../lib/translator.mjs"
 import { createDotGateway, startServer } from "../server.mjs"
 import { CodexAeonPlugin } from "../index.mjs"
@@ -123,7 +123,7 @@ function makeMockAsbFetch({ replyChunks = ["PO", "NG"], reasoningChunks = ["thin
 }
 
 test("normalizeEffort, normalizeServiceTier, and stripProviderPrefix handle ultra, fast, priority, and prefixes", () => {
-  assert.equal(normalizeEffort("ultra"), "max")
+  assert.equal(normalizeEffort("ULTRA"), "ultra")
   assert.equal(normalizeEffort("EXTRA_HIGH"), "xhigh")
   assert.equal(normalizeEffort("unknown", "high"), "high")
   assert.equal(normalizeServiceTier("fast"), "fast")
@@ -215,6 +215,28 @@ test("Responses, Chat, and Anthropic parsers map model, effort, service_tier, in
   assert.equal(a.effort, "max")
   assert.equal(a.serviceTier, "fast")
   assert.equal(a.baseInstructions, "anthro sys")
+})
+
+test("Astra 6.3 preserves distinct efforts from discovery through AddUserMessage", async () => {
+  const model = "gpt-6.3-astra"
+  const cred = { accessToken: "tok", accountId: "acct-1" }
+  const levels = ["max", "ultra", "persistent"]
+  const live = await listLiveModels(cred, {
+    fetchImpl: async () => Response.json({ data: { values: [{
+      id: model, supportedReasoningEfforts: { values: levels.map(reasoningEffort => ({ reasoningEffort })) },
+    }] } }),
+  })
+  assert.deepEqual(live[0].efforts, levels)
+  for (const effort of ["ultra", "persistent"]) {
+    const { fetchImpl, calls } = makeMockAsbFetch({ model })
+    const messages = [{ role: "user", content: "hi" }]
+    assert.equal(parseChatRequest({ model, messages, reasoning_effort: effort }).effort, effort)
+    assert.equal(parseAnthropicRequest({ model, messages, output_config: { effort } }).effort, effort)
+    const parsed = parseResponsesRequest({ model: `codex-aeon/${model}`, input: "hi", reasoning: { effort } })
+    const result = await executeProtocolRequest(parsed, cred, { fetchImpl, warmPool: false })
+    assert.equal((await result.json()).reasoning.effort, effort)
+    assert.equal(calls.find(c => c.method === RPC_METHODS.ADD_USER_MESSAGE).request.effort, effort)
+  }
 })
 
 test("executeProtocolRequest streams OpenAI Responses SSE from aeon_child Attach + AddUserMessage with serviceTier", async () => {
@@ -984,7 +1006,10 @@ test("CodexAeonPlugin exposes valid Magpie/OpenCode provider hooks", async () =>
   const cfg = {}
   await hooks.config(cfg)
   assert.equal(cfg.provider["codex-aeon"].npm, "@ai-sdk/openai")
-  assert.equal(Object.keys(cfg.provider["codex-aeon"].models).length, 9)
+  const models = cfg.provider["codex-aeon"].models
+  assert.equal(Object.keys(models).length, 10)
+  assert.deepEqual(Object.keys(models["gpt-6.3-astra"].variants), ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
+  assert.equal(models["gpt-6.2-astra"].variants.persistent, undefined)
   assert.equal(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].name, "ChatGPT Dot · GPT-6.2-Astra")
   assert.equal(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].fast, true)
   assert.deepEqual(cfg.provider["codex-aeon"].models["gpt-6.2-astra"].serviceTiers, ["priority"])
@@ -1589,8 +1614,8 @@ test("872K max context window: normalizeModelContextWindow, buildModelsListRespo
 })
 
 test("reasoning.effort aliases, persistent->max safety, Anthropic thinking budget mapping, and Luna clamp", () => {
-  assert.equal(normalizeEffort("persistent"), "max")
-  assert.equal(normalizeEffort("ultra"), "max")
+  assert.equal(clampEffortForModel("gpt-6.2-astra", "persistent"), "max")
+  assert.equal(clampEffortForModel("custom", "ultra"), "max")
   assert.equal(normalizeEffort("standard"), "medium")
   assert.equal(normalizeEffort("extended"), "high")
   assert.equal(normalizeEffort("extra_high"), "xhigh")
