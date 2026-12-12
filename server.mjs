@@ -413,7 +413,7 @@ export function createDotGateway({
             },
           })
           sessionManager.clear()
-          if (models.length) store.syncModels(models)
+          if (models.length) store.applyExtraEfforts(store.syncModels(models))
           const rateLimits = await readAccountRateLimits(local, { fetchImpl, signal: reqCtl.signal }).catch(() => null)
           return sendJSON(res, 200, {
             ok: true,
@@ -479,7 +479,7 @@ export function createDotGateway({
           const cred = await getUpstreamCred(reqCtl.signal)
           if (!cred) return sendJSON(res, 401, { error: "尚未连接 Codex 上游凭据（请先同步 ~/.codex/auth.json 或粘贴 Token）" })
           const live = await listLiveModels(cred, { fetchImpl, signal: reqCtl.signal })
-          if (live.length > 0) store.syncModels(live)
+          if (live.length > 0) store.applyExtraEfforts(store.syncModels(live))
           return sendJSON(res, 200, {
             ok: true,
             count: live.length,
@@ -741,7 +741,10 @@ export function createDotGateway({
 
       if (method === "GET" && (pathname === "/v1/models" || pathname === "/models")) {
         const live = await listLiveModels(cred, { fetchImpl, signal: reqCtl.signal }).catch(() => [])
-        if (live.length) store.syncModels(live)
+        if (live.length) {
+          const synced = store.syncModels(live)
+          store.applyExtraEfforts(synced)
+        }
         const s = store.get()
         const selected = s.models.filter((m) => m.selected)
         const list = selected.length ? selected : s.models.length ? s.models : [...DEFAULT_MODELS, ...DEFAULT_IMAGE_MODELS]
