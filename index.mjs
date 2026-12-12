@@ -778,7 +778,10 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
                 warmPool,
                 signal,
                 imageRoute: readHeaderValue(init, input, "x-codex-image-route") || "auto",
-                onComplete({ model, usage }) {
+                onComplete({ model, usage, diagnostics }) {
+                  if (diagnostics && localServiceRef?.listening) {
+                    localServiceRef.store.recordUsage(model, usage, diagnostics)
+                  }
                   if (usage && typeof magpie?.usage === "function") {
                     try {
                       magpie.usage(PROVIDER_ID, {

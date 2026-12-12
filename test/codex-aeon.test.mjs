@@ -412,8 +412,14 @@ test("Chat Completions, Responses, and Anthropic native dynamicTools + RespondSe
     assert.equal(req1.dynamicTools.length, 2)
     assert.equal(req1.baseInstructions, "DSH system prompt")
 
-    const res1 = await executeProtocolRequest(req1, cred, { fetchImpl, sessionManager: mgr, warmPool: false })
+    let turn
+    const res1 = await executeProtocolRequest(req1, cred, {
+      fetchImpl, sessionManager: mgr, warmPool: false, onComplete: result => { turn = result },
+    })
     const sse1 = await res1.text()
+    assert.equal(turn.diagnostics.clientToolCalls, 2)
+    assert.equal(turn.diagnostics.reportedStatus, null)
+    assert.equal(turn.usage.estimated, true)
     assert.match(sse1, /"id":"exec-call-1"/)
     assert.match(sse1, /"name":"write"/)
     assert.match(sse1, /"id":"exec-call-2"/)
@@ -854,6 +860,27 @@ test("Local gateway HTTP server serves UI, /v1/models, /v1/responses, /v1/chat/c
     const aJson = await aRes.json()
     assert.equal(aJson.type, "message")
     assert.ok(aJson.content.some((b) => b.type === "text" && b.text === "PONG"))
+
+    const logUrl = `${base}/api/ui/usage`
+    assert.equal((await fetch(logUrl)).status, 403)
+    const log = await fetch(logUrl, { headers: { "X-UI-Token": gw.uiToken } })
+    const { history } = await log.json()
+    assert.equal(history.length, 3)
+    for (const row of history) {
+      assert.equal(row.reportedStatus, "TURN_STATUS_COMPLETED")
+      assert.equal(row.usageSource, "upstream")
+      assert.equal(row.clientToolCalls, 0)
+      assert.ok(row.durationMs >= 0)
+      assert.equal(row.inputTokens, 100)
+      assert.equal(row.outputTokens, 8)
+    }
+    assert.equal(history[0].requestedEffort, "max")
+    assert.equal(history[1].requestedModel, "gpt-6.2-sol")
+    assert.doesNotMatch(JSON.stringify(history), /PONG|mock-jwt|thinking\.\.\./)
+    gw.store.recordUsage("test", { estimated: true, inputTokens: 12 })
+    gw.store.recordUsage("test", null)
+    const saved = JSON.parse(fs.readFileSync(statePath, "utf8")).usageHistory
+    assert.deepEqual(saved.slice(-2).map(row => row.usageSource), ["estimated", "unknown"])
 
     // 6. UI CSRF protection + persisting defaultServiceTier + detect-protocol tier echo
     const badUi = await fetch(`${base}/api/ui/state`)

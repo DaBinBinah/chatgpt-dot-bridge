@@ -248,6 +248,19 @@
   .adv-body {
     border-top: 1px solid var(--divider);
   }
+  .turn-log {
+    padding: 12px 16px;
+    font-size: 12px;
+    line-height: 1.7;
+    overflow-wrap: anywhere;
+  }
+  .turn-log article {
+    border-top: 1px solid var(--divider);
+    padding-top: 8px;
+    margin-top: 8px;
+    color: var(--text-secondary);
+  }
+  .turn-log strong { color: var(--text); font-weight: 500; }
 
   @media (max-width: 820px) {
     .workspace-grid {
@@ -1250,14 +1263,14 @@
         <div id="quotaStrip" class="quota-strip" hidden>
           <div class="quota-item">
             <div class="quota-head">
-              <span>5 小时额度</span>
+              <span>5 小时已用</span>
               <span id="quota5hVal" class="quota-val">—</span>
             </div>
             <div class="quota-bar"><i id="quota5hBar" style="width:0%"></i></div>
           </div>
           <div class="quota-item">
             <div class="quota-head">
-              <span>7 天额度</span>
+              <span>7 天已用</span>
               <span id="quota7dVal" class="quota-val">—</span>
             </div>
             <div class="quota-bar"><i id="quota7dBar" style="width:0%"></i></div>
@@ -1397,6 +1410,17 @@
         </div>
       </div>
     </section>
+
+    <details class="advanced-panel" id="turnPanel">
+      <summary>
+        <span class="adv-title">请求诊断</span>
+        <span class="adv-sub">最近 10 次 · 展开时刷新</span>
+      </summary>
+      <div class="adv-body turn-log">
+        <div class="pref-note">模型和档位为请求值。仅在收到改派通知时显示目标模型；实际档位和 Dot 原生子代理未独立确认。Token 不等于套餐扣费。</div>
+        <div id="turnLog" aria-live="polite"></div>
+      </div>
+    </details>
 
     <!-- Section 4: Collapsible Advanced & Diagnostics -->
     <details id="advancedPanel" class="advanced-panel">
@@ -1775,18 +1799,57 @@
     renderAccounts()
     renderUpstream()
     renderModels()
+    renderTurns(appState.usageHistory)
     updateDirtyState()
   }
 
+  function renderTurns(history = []) {
+    const log = $("turnLog")
+    log.replaceChildren()
+    if (!history.length) {
+      log.textContent = "暂无请求记录"
+      return
+    }
+    for (const row of history.slice(-10).reverse()) {
+      const item = document.createElement("article")
+      const title = document.createElement("strong")
+      const request = row.requestedModel ? `请求 ${row.requestedModel} · ${row.requestedEffort}` : `模型 ${row.model}`
+      const route = row.requestedModel && row.model !== row.requestedModel ? ` → 上游改派 ${row.model}` : ""
+      title.textContent = `${new Date(row.at).toLocaleTimeString()} · ${request}${route}`
+      const stats = document.createElement("div")
+      const source = row.usageSource === "estimated" ? "本地估算" : row.usageSource === "upstream" ? "上游报告" : "来源未知"
+      stats.textContent = row.usageSource === "unknown" ? "Token 未报告" :
+        `${source} · 输入 ${row.inputTokens}（缓存 ${row.cachedInputTokens}） · 输出 ${row.outputTokens}（推理 ${row.reasoningOutputTokens}）`
+      item.append(title, stats)
+      if (row.requestedModel) {
+        const detail = document.createElement("div")
+        detail.textContent = `${row.durationMs} ms · 客户端工具请求 ${row.clientToolCalls ?? "未知"} · 上游状态 ${row.reportedStatus || "未报告"}`
+        item.append(detail)
+      }
+      log.append(item)
+    }
+  }
+
+  $("turnPanel").addEventListener("toggle", async () => {
+    if (!$("turnPanel").open) return
+    try {
+      const data = await api("/api/ui/usage")
+      appState.usageHistory = data.history
+      renderTurns(data.history)
+    } catch {
+      $("turnLog").textContent = "请求记录刷新失败，请重新展开。"
+    }
+  })
+
   function setQuotaBar(barEl, valEl, pctRaw) {
-    const pct = Number(pctRaw)
+    const pct = pctRaw == null || pctRaw === "" ? NaN : Number(pctRaw)
     if (!Number.isFinite(pct)) {
       valEl.textContent = "—"
       barEl.style.width = "0%"
       barEl.className = ""
       return
     }
-    const clamped = Math.max(0, Math.min(100, Math.round(pct)))
+    const clamped = Math.max(0, Math.min(100, pct))
     valEl.textContent = `${clamped}%`
     barEl.style.width = `${clamped}%`
     barEl.className = clamped >= 90 ? "err" : clamped >= 75 ? "warn" : ""

@@ -359,6 +359,9 @@ export function createDotGateway({
           return sendJSON(res, 403, { error: "Invalid UI token" })
         }
 
+        if (method === "GET" && pathname === "/api/ui/usage") {
+          return sendJSON(res, 200, { history: store.get().usageHistory.slice(-10) }, req)
+        }
         if (method === "GET" && pathname === "/api/ui/state") {
           const up = await upstreamSummary(reqCtl.signal)
           let rateLimits = null
@@ -516,6 +519,7 @@ export function createDotGateway({
           let lastTextAt = null
           let text = ""
           let effectiveModel = probeModel
+          let turn
           let threadId = ""
           let usage = null
           try {
@@ -545,6 +549,7 @@ export function createDotGateway({
               if (ev.type === "agent_message_completed" && !text && ev.text) text = ev.text
               if (ev.type === "token_usage") usage = ev.usage
               if (ev.type === "turn_completed") {
+                turn = ev
                 usage = ev.usage || usage
                 effectiveModel = ev.effectiveModel || effectiveModel
                 if ("serviceTier" in ev) appliedServiceTier = ev.serviceTier
@@ -552,6 +557,10 @@ export function createDotGateway({
               }
             }
             const totalMs = Date.now() - t0
+            store.recordUsage(effectiveModel, usage, {
+              requestedModel: probeModel, requestedEffort: effort, durationMs: totalMs,
+              reportedStatus: turn?.reportedStatus, clientToolCalls: turn?.toolCalls?.length,
+            })
             const ttftMs = ttft ?? totalMs
             const outputTokens = Number(usage?.outputTokens || 0) || (text ? Math.max(1, Math.round(text.length / 3.5)) : 0)
             const genMs =
@@ -633,6 +642,7 @@ export function createDotGateway({
           let reasoning = ""
           let usage = null
           let effectiveModel = streamModel
+          let turn
 
           try {
             for await (const ev of executeAeonChildStream(cred, {
@@ -671,6 +681,7 @@ export function createDotGateway({
               } else if (ev.type === "token_usage") {
                 usage = ev.usage
               } else if (ev.type === "turn_completed") {
+                turn = ev
                 usage = ev.usage || usage
                 effectiveModel = ev.effectiveModel || effectiveModel
                 if ("serviceTier" in ev) appliedServiceTier = ev.serviceTier
@@ -691,7 +702,10 @@ export function createDotGateway({
               effort,
               text: text.slice(0, 80),
             })
-            if (usage) store.recordUsage(effectiveModel, usage)
+            store.recordUsage(effectiveModel, usage, {
+              requestedModel: streamModel, requestedEffort: effort, durationMs: totalMs,
+              reportedStatus: turn?.reportedStatus, clientToolCalls: turn?.toolCalls?.length,
+            })
             writeLine({
               type: "summary",
               ok: true,
@@ -846,8 +860,8 @@ export function createDotGateway({
           fetchImpl,
           signal: reqCtl.signal,
           imageRoute: String(req.headers["x-codex-image-route"] || "auto").trim(),
-          onComplete({ model, usage }) {
-            if (usage) store.recordUsage(model, usage)
+          onComplete({ model, usage, diagnostics }) {
+            if (usage || diagnostics) store.recordUsage(model, usage, diagnostics)
           },
         })
         await pipeWebResponse(webRes, res, req)
