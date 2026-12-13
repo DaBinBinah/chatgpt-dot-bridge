@@ -834,6 +834,16 @@ test("Dot delegation uses native activity, file snapshots, follow-ups and an aut
     assert.equal((await post("/mcp", { jsonrpc: "2.0", method: "notifications/initialized" }, auth)).status, 202)
     assert.equal((await mcp("initialize", { protocolVersion: "2025-06-18" })).result.protocolVersion, "2025-06-18")
     assert.equal((await mcp("tools/list")).result.tools[0].name, "dot_delegate")
+    const notification = { jsonrpc: "2.0", method: "notifications/initialized" }
+    const batch = [notification, { jsonrpc: "2.0", method: "ping", id: 1 }, { jsonrpc: "2.0", method: "tools/list", id: 2 }]
+    const legacy = { ...auth, "MCP-Protocol-Version": "2025-03-26" }
+    const replies = await (await post("/mcp", batch, legacy)).json()
+    assert.deepEqual(replies.map(reply => reply.id), [1, 2])
+    assert.equal(replies[1].result.tools[0].name, "dot_delegate")
+    assert.equal((await post("/mcp", [notification], auth)).status, 202)
+    assert.equal((await (await post("/mcp", [], legacy)).json()).error.code, -32600)
+    const modern = await post("/mcp", batch, { ...auth, "MCP-Protocol-Version": "2025-11-25" })
+    assert.equal((await modern.json()).error.code, -32600)
     assert.equal((await mcp("tools/call", { name: "unknown" })).error.code, -32602)
     for (const invalid of [{ count: 5 }, { files: [...files, ...files] }, { files: [{ name: "../a", content: "" }] },
       { files: [{ name: "a", content: "a".repeat(524289) }] }, { mode: "workspace_write" }, { followup: "dot_unknown" }]) {

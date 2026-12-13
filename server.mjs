@@ -804,7 +804,7 @@ export function createDotGateway({
         } catch {
           return sendJSON(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })
         }
-        const reply = await handleMcp(message, { cred, store, sessionManager, fetchImpl, signal: reqCtl.signal })
+        const reply = await handleMcp(message, { cred, store, sessionManager, fetchImpl, signal: reqCtl.signal }, version)
         if (reply) return sendJSON(res, 200, reply)
         res.writeHead(202)
         return res.end()
