@@ -84,14 +84,16 @@ function showReplacement(article, change, original, handle) {
   if (handle?.createWritable) {
     const apply = taskElement(actions, "button", "确认覆盖 " + change.name, "btn primary sm")
     apply.type = "button"
+    taskElement(actions, "span", "写回时请暂停其他编辑器的自动保存。", "pref-note")
     apply.onclick = async () => {
       apply.disabled = true
       let writer
       try {
         writer = await handle.createWritable({ mode: "exclusive" })
+        // Writes are staged until close(). Check for external saves after staging.
+        await writer.write(change.content)
         const current = await readSnapshot(await handle.getFile())
         if (current.content !== original.content) throw new Error("原文件已变化，请重新提交任务")
-        await writer.write(change.content)
         await writer.close()
         apply.textContent = "已写入 " + change.name
       } catch (error) {
