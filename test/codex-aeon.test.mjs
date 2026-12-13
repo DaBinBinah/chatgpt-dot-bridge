@@ -17,7 +17,7 @@ function makeFakeJwt(payload) {
   return `${hdr}.${body}.sig`
 }
 
-function makeMockAsbFetch({ replyChunks = ["PO", "NG"], reasoningChunks = ["thinking..."], model = "gpt-6.2-astra" } = {}) {
+function makeMockAsbFetch({ replyChunks = ["PO", "NG"], reasoningChunks = ["thinking..."], model = "gpt-6.2-astra", activities = [] } = {}) {
   const calls = []
   const fetchImpl = async (url, init = {}) => {
     const body = init.body ? JSON.parse(init.body) : {}
@@ -74,6 +74,9 @@ function makeMockAsbFetch({ replyChunks = ["PO", "NG"], reasoningChunks = ["thin
         { result: { notification: { turnStarted: { params: { threadId: body.request.threadId, turn: { id: "turn-1" } } } } } },
         ...reasoningChunks.map((d) => ({
           result: { notification: { itemReasoningSummaryTextDelta: { params: { threadId: body.request.threadId, turnId: "turn-1", itemId: "rs-1", delta: d } } } },
+        })),
+        ...activities.map(subAgentActivity => ({
+          result: { notification: { itemCompleted: { params: { turnId: "turn-1", item: { subAgentActivity } } } } },
         })),
         ...replyChunks.map((d) => ({
           result: { notification: { itemAgentMessageDelta: { params: { threadId: body.request.threadId, turnId: "turn-1", itemId: "msg-1", delta: d } } } },
@@ -790,6 +793,106 @@ test("AeonChildSessionManager isolates standby pool by serviceTier and reflects 
   // Server downgrade (ultrafast -> null) is reflected in appliedServiceTier
   const d = await mgr.acquireThread(cred, { model: "gpt-6.2-astra", serviceTier: "ultrafast", warmPool: false, fetchImpl })
   assert.equal(d.appliedServiceTier, null)
+})
+
+test("Dot delegation uses native activity, file snapshots, follow-ups and an authenticated MCP tool", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dot-delegate-"))
+  const statePath = path.join(tmpDir, "state.json")
+  const activity = (kind, extra = {}) => ({
+    agentThreadId: "private-thread", agentPath: "/root/reviewer", kind: "SUB_AGENT_ACTIVITY_KIND_" + kind, ...extra,
+  })
+  const replyChunks = ["Reviewed"]
+  const { fetchImpl, calls } = makeMockAsbFetch({
+    replyChunks,
+    activities: [
+      activity("STARTED", { model: "gpt-6.3-astra", reasoningEffort: "xhigh" }),
+      activity("STARTED"), activity("COMPLETED"),
+    ],
+  })
+  const gw = createDotGateway({ port: 0, statePath, fetchImpl })
+  gw.store.update({ upstreamAuth: { accessToken: "mock-jwt" }, requireCallerKey: false })
+  await new Promise(resolve => gw.server.listen(0, "127.0.0.1", resolve))
+  const base = `http://127.0.0.1:${gw.server.address().port}`
+  const post = (route, body, headers) => fetch(base + route, { method: "POST", headers, body: JSON.stringify(body) })
+  const ui = { "X-UI-Token": gw.uiToken }
+  const auth = { Authorization: "Bearer " + gw.store.activeCallerKey() }
+  const delegate = async body => {
+    const response = await post("/api/ui/delegate", body, ui)
+    return (await response.text()).trim().split("\n").map(line => JSON.parse(line))
+  }
+  const mcp = (method, params) => post("/mcp", { jsonrpc: "2.0", method, params, id: 7 }, auth).then(r => r.json())
+  const files = [{ name: "add.js", content: "private-file-text" }]
+  try {
+    const html = await (await fetch(base)).text()
+    assert.match(html, /Dot 协作/)
+    assert.match(html, /function renderTaskModels/)
+    assert.doesNotThrow(() => new Function(html.split("<script>").at(-1).split("</script>")[0]))
+    assert.equal((await post("/api/ui/delegate", {})).status, 403)
+    assert.equal((await post("/api/ui/delegate", null, ui)).status, 400)
+    assert.equal((await post("/api/ui/delegate", undefined, ui)).status, 400)
+    assert.equal((await post("/mcp", {})).status, 401)
+    assert.equal((await post("/mcp", { jsonrpc: "2.0", method: "notifications/initialized" }, auth)).status, 202)
+    assert.equal((await mcp("initialize", { protocolVersion: "2025-06-18" })).result.protocolVersion, "2025-06-18")
+    assert.equal((await mcp("tools/list")).result.tools[0].name, "dot_delegate")
+    assert.equal((await mcp("tools/call", { name: "unknown" })).error.code, -32602)
+    for (const invalid of [{ count: 5 }, { files: [...files, ...files] }, { files: [{ name: "../a", content: "" }] },
+      { files: [{ name: "a", content: "a".repeat(524289) }] }, { mode: "workspace_write" }, { followup: "dot_unknown" }]) {
+      const events = await delegate({ prompt: "review", ...invalid })
+      assert.equal(events[0].type, "error")
+    }
+    assert.equal(calls.length, 0)
+    const events = await delegate({ prompt: "review", files })
+    assert.deepEqual(events.map(e => e.type), ["agent", "agent", "result"])
+    const result = events.at(-1)
+    assert.equal(result.summary, "Reviewed")
+    assert.equal(result.agents.length, 1)
+    assert.equal(result.agents[0].status, "completed")
+    assert.equal(result.agents[0].effort, "xhigh")
+    assert.deepEqual(result.changes, [])
+    const sent = calls.find(c => c.method === RPC_METHODS.ADD_USER_MESSAGE)
+    assert.equal(sent.request.effort, "ultra")
+    assert.match(JSON.stringify(sent.request), /private-file-text/)
+    assert.equal(sent.request.outputSchema, undefined)
+    replyChunks[0] = JSON.stringify({ summary: "Fixed", changes: [{ name: "add.js", content: "a+b" }] })
+    const edit = (await delegate({ prompt: "fix", mode: "workspace_write", files, followup: result.followup })).at(-1)
+    assert.equal(edit.changes[0].content, "a+b")
+    assert.equal(calls.filter(c => c.method === RPC_METHODS.PREWARM).length, 1)
+    assert.equal(calls.filter(c => c.method === RPC_METHODS.ADD_USER_MESSAGE).at(-1).request.outputSchema.type, "object")
+    replyChunks[0] = "The reviewer checked add.js"
+    const followup = (await delegate({ prompt: "Which file?", followup: edit.followup })).at(-1)
+    assert.deepEqual(followup.changes, [])
+    const lastMessage = calls.filter(c => c.method === RPC_METHODS.ADD_USER_MESSAGE).at(-1).request
+    const input = JSON.parse(lastMessage.input.values[0].text.text)
+    assert.deepEqual(input.files, [])
+    assert.equal(input.history.at(-1).task, "fix")
+    assert.equal(input.history.at(-1).summary, "Fixed")
+    assert.deepEqual(input.history.at(-1).files, ["add.js"])
+    assert.deepEqual(input.history.at(-1).agents, ["/root/reviewer"])
+    assert.doesNotMatch(JSON.stringify(input), /private-file-text|a\+b/)
+    assert.equal(lastMessage.outputSchema, undefined)
+    assert.equal(lastMessage.threadId, sent.request.threadId)
+    let previous = followup
+    for (const prompt of ["fourth", "fifth", "sixth"]) {
+      previous = (await delegate({ prompt, followup: previous.followup })).at(-1)
+    }
+    const sixth = calls.filter(c => c.method === RPC_METHODS.ADD_USER_MESSAGE).at(-1).request
+    assert.deepEqual(JSON.parse(sixth.input.values[0].text.text).history.map(turn => turn.task),
+      ["fix", "Which file?", "fourth", "fifth"])
+    const readonly = await mcp("tools/call", { name: "dot_delegate", arguments: { prompt: "review", files } })
+    assert.deepEqual(JSON.parse(readonly.result.content[0].text).changes, [])
+    const standalone = calls.filter(c => c.method === RPC_METHODS.ADD_USER_MESSAGE).at(-1).request
+    assert.equal(JSON.parse(standalone.input.values[0].text.text).history, undefined)
+    replyChunks[0] = JSON.stringify({ summary: "Unexpected", changes: [{ name: "other.js", content: "no" }] })
+    assert.equal((await delegate({ prompt: "edit", files, mode: "workspace_write" })).at(-1).type, "error")
+    const saved = fs.readFileSync(statePath, "utf8")
+    assert.doesNotMatch(saved, /private-thread|private-file-text|reviewer/)
+    assert.equal(JSON.parse(saved).usageHistory[0].agentsCompleted, 1)
+    gw.store.update({ enabled: false })
+    assert.equal((await post("/api/ui/delegate", {}, ui)).status, 503)
+    assert.equal((await post("/mcp", {}, auth)).status, 503)
+  } finally {
+    gw.server.close()
+  }
 })
 
 test("Local gateway HTTP server serves UI, /v1/models, /v1/responses, /v1/chat/completions, /v1/messages", async () => {
