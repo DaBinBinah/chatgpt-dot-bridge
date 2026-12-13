@@ -2274,7 +2274,7 @@
   $("addrLink").addEventListener("click", copyBaseUrl)
   $("copyUrlBtn").addEventListener("click", copyBaseUrl)
   $("copyMcpBtn").onclick = async () => {
-    const url = `http://127.0.0.1:${appState.port}/mcp`
+    const url = new URL("/mcp", location.href).href
     await copyText(url)
     toast("已复制 MCP 地址，请使用 Bearer 访问密钥")
   }
