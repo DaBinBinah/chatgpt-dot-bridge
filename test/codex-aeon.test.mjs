@@ -894,6 +894,11 @@ test("Dot delegation uses native activity, file snapshots, follow-ups and an aut
     assert.equal(JSON.parse(standalone.input.values[0].text.text).history, undefined)
     replyChunks[0] = JSON.stringify({ summary: "Unexpected", changes: [{ name: "other.js", content: "no" }] })
     assert.equal((await delegate({ prompt: "edit", files, mode: "workspace_write" })).at(-1).type, "error")
+    const full = { name: "full.txt", content: "a".repeat(512 * 1024) }
+    const grown = { ...full, content: full.content + "!" }
+    replyChunks[0] = JSON.stringify({ summary: "Extended", changes: [grown] })
+    const expanded = await delegate({ prompt: "extend", files: [full], mode: "workspace_write" })
+    assert.equal(expanded.at(-1).changes[0].content.length, full.content.length + 1)
     const saved = fs.readFileSync(statePath, "utf8")
     assert.doesNotMatch(saved, /private-thread|private-file-text|reviewer/)
     assert.equal(JSON.parse(saved).usageHistory[0].agentsCompleted, 1)
