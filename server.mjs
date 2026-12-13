@@ -18,6 +18,8 @@ import {
   stripProviderPrefix,
 } from "./lib/constants.mjs"
 import { StateStore, maskSecret } from "./lib/store.mjs"
+import { delegateTask } from "./lib/delegation.mjs"
+import { handleMcp, supportedProtocols } from "./lib/mcp.mjs"
 import {
   defaultCodexAuthPath,
   extractTokenMeta,
@@ -343,6 +345,7 @@ export function createDotGateway({
       if (method === "GET" && (pathname === "/" || pathname === "/index.html" || pathname === "/ui")) {
         let html = fs.readFileSync(UI_HTML_PATH, "utf8")
         html = html.replace("__UI_TOKEN_PLACEHOLDER__", uiToken)
+        html = html.replace("/* DOT_COLLABORATION */", () => fs.readFileSync(path.join(HERE, "ui", "collaboration.js"), "utf8"))
         res.writeHead(200, corsHeaders(req, {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
@@ -607,6 +610,40 @@ export function createDotGateway({
           }
         }
 
+        if (method === "POST" && pathname === "/api/ui/delegate") {
+          if (!store.get().enabled) return sendJSON(res, 503, { error: "请先启用 ChatGPT Dot" })
+          const raw = await readReqBody(req)
+          let body
+          try {
+            body = JSON.parse(raw)
+          } catch {
+            return sendJSON(res, 400, { error: "任务请求不是有效的 JSON" })
+          }
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            return sendJSON(res, 400, { error: "请提交任务对象" })
+          }
+          const cred = await getUpstreamCred(reqCtl.signal)
+          if (!cred) return sendJSON(res, 401, { error: "请先在控制台同步本机登录" })
+          res.writeHead(200, corsHeaders(req, {
+            "Content-Type": "application/x-ndjson; charset=utf-8",
+            "Cache-Control": "no-store, no-transform",
+          }))
+          const progress = event => {
+            if (!res.destroyed) res.write(JSON.stringify(event) + "\n")
+          }
+          try {
+            const result = await delegateTask(body, {
+              cred, store, sessionManager, fetchImpl, signal: reqCtl.signal, progress, allowFollowup: true,
+            })
+            progress({ type: "result", ...result })
+          } catch (error) {
+            progress({ type: "error", message: error.message })
+          } finally {
+            res.end()
+          }
+          return
+        }
+
         // Streaming live test console endpoint (NDJSON events with raw Attach frame visibility)
         if (method === "POST" && pathname === "/api/ui/test-stream") {
           const raw = await readReqBody(req)
@@ -739,7 +776,7 @@ export function createDotGateway({
       }
 
       const callerToken = extractCallerToken(req)
-      if (!store.isValidCallerKey(callerToken, { force: !loopbackOnly })) {
+      if (!store.isValidCallerKey(callerToken, { force: !loopbackOnly || pathname === "/mcp" })) {
         return sendJSON(res, 401, { error: { message: "Invalid ChatGPT Dot caller API key", type: "authentication_error" } })
       }
 
@@ -751,6 +788,26 @@ export function createDotGateway({
             type: "authentication_error",
           },
         })
+      }
+
+      if (pathname === "/mcp") {
+        if (method !== "POST") {
+          res.writeHead(405, { Allow: "POST" })
+          return res.end()
+        }
+        const version = req.headers["mcp-protocol-version"]
+        if (version && !supportedProtocols.includes(version)) return sendJSON(res, 400, { error: "Unsupported MCP version" })
+        const raw = await readReqBody(req)
+        let message
+        try {
+          message = JSON.parse(raw)
+        } catch {
+          return sendJSON(res, 400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })
+        }
+        const reply = await handleMcp(message, { cred, store, sessionManager, fetchImpl, signal: reqCtl.signal }, version)
+        if (reply) return sendJSON(res, 200, reply)
+        res.writeHead(202)
+        return res.end()
       }
 
       if (method === "GET" && (pathname === "/v1/models" || pathname === "/models")) {
