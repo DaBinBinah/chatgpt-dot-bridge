@@ -18,6 +18,7 @@
     "page",
     "panel",
     "ui",
+    "CHANGELOG.md",
     "LICENSE"
   ],
   "scripts": {
