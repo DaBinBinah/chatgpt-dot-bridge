@@ -2,6 +2,12 @@
 
 # ChatGPT Dot (`chatgpt-dot-bridge`)
 
+<p align="center">
+  <a href="https://x.com/yedabinbinah"><img src="https://img.shields.io/badge/Follow-%40yedabinbinah-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow @yedabinbinah on X"></a>
+  <a href="https://github.com/DaBinBinah"><img src="https://img.shields.io/badge/GitHub-DaBinBinah-181717?style=for-the-badge&logo=github&logoColor=white" alt="GitHub DaBinBinah"></a>
+</p>
+<p align="center">👋 作者 <b>DaBin</b>，欢迎在 X（推特）关注我，第一时间获取插件更新，也欢迎交流和反馈！</p>
+
 用你自己的 ChatGPT（Codex）账号，在 [Magpie](https://github.com/yetone/magpie) 里直接使用 ChatGPT Dot 模型，自带本地转发网关和测试页。
 
 > 非官方插件，与 OpenAI 无关，账号风险自负。请求消耗你 ChatGPT 套餐里的 Codex 额度（与 Codex 共用 5 小时 / 7 天窗口）。
