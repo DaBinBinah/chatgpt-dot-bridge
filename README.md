@@ -46,7 +46,7 @@ magpie plugin login codex-aeon
 ## 功能
 
 - 支持 OpenAI（Responses / Chat）和 Anthropic 接口、工具调用、Fast / Ultra Fast 速度档位
-- `gpt-6.3-astra` 支持传递 `ultra`（最高推理与自动委派）和 `persistent`（持续处理长任务），与 Ultra Fast 加速无关。更新后请刷新模型列表；实际可用性取决于 Dot 上游。其他模型仍将这两档映射为 `max`。
+- `gpt-6.3-astra`、`gpt-6.2-sol`、`gpt-6.2-astra`、`gpt-6.1-sol`、`gpt-6-sol`、`gpt-6-astra`、`gpt-5.6-luna` 支持传递 `ultra`（最高推理与自动委派）和 `persistent`（持续处理长任务），与 Ultra Fast 加速无关。更新后请刷新模型列表；实际可用性取决于 Dot 上游。`gpt-6-luna`、`gpt-6.1-terra`、图像模型及其余未验证模型仍将这两档映射为 `max`。
 - 设置思考档位：Responses 用 `reasoning.effort`，Chat 用 `reasoning_effort`，Anthropic 用 `output_config.effort`。Persistent 不会让本地网关自动续跑或取消超时。
 - 自带测试台：看 5h / 7d 已用百分比（保留上游精度）、测模型连通性和输出速度
 - 「请求诊断」显示本地网关记录的最近 10 次请求，包括请求模型与档位、上游改派、耗时、客户端工具请求数和 Token 来源。网关未运行时不记录 Magpie 直连请求。旧记录来源未知；未返回状态或用量不表示没有消耗。客户端工具请求不是 Dot 原生子代理的执行凭证。

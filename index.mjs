@@ -458,6 +458,20 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
           },
         },
         {
+          key: "persistent_effort",
+          placement: "top",
+          default: false,
+          label: "Default Persistent reasoning effort (reasoning.effort='persistent')",
+          labels: {
+            zh: "默认使用 Persistent 专属挡位 (reasoning.effort='persistent')",
+            en: "Default Persistent reasoning effort (reasoning.effort='persistent')",
+          },
+          description: "Uses the specialist effort='persistent' tier (new on 2026-12-12, above ultra) when the caller does not specify reasoning.effort.",
+          descriptions: {
+            zh: "调用方未显式传入思考等级时，默认按 effort='persistent'（2026-12-12 新增的专属挡位，高于 ultra）发起请求。",
+          },
+        },
+        {
           key: "reasoning_summary",
           default: true,
           label: "Stream reasoning summary",
@@ -752,7 +766,11 @@ export async function CodexAeonPlugin({ client, magpie } = {}, pluginOptions = {
             const storeDefaultEffort = localServiceRef?.store?.get?.()?.defaultEffort
               ? normalizeEffort(localServiceRef.store.get().defaultEffort, "medium")
               : "medium"
-            const defaultEffort = getBoolOption(magpie, "max_effort", false) ? "max" : storeDefaultEffort
+            const defaultEffort = getBoolOption(magpie, "persistent_effort", false)
+              ? "persistent"
+              : getBoolOption(magpie, "max_effort", false)
+                ? "max"
+                : storeDefaultEffort
             const defaults = {
               defaultEffort,
               headerEffort: readHeaderValue(init, input, "x-codex-reasoning-effort"),
